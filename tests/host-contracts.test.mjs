@@ -1450,6 +1450,57 @@ for (const variant of [
   assert.deepEqual(await measurePolicy(threadId), ['allow', 'allow', 'allow', 'deny'], 'rejected R1 must not drop restricted-full enforcement on accepted partial R2');
 }
 
+// Reverse direction: P0 is Full + subagentsEnabled, R1 tightens subagentsDisabled=true in flight, partial R2 carrying permissionMode=full must fail closed outbound without leaking if R1 fails.
+for (const r1Ok of [true, false]) {
+  const threadId = 'thr-partial-tighten-' + (r1Ok ? 'ok' : 'fail');
+  const sessionId = 'sess-partial-tighten-' + (r1Ok ? 'ok' : 'fail');
+  const startId = reqId();
+  const fullEnabled = {
+    permissionMode: 'full',
+    permissionScope: 'full',
+    approvalReviewer: null,
+    permissionEscalation: null,
+    providerOptions: {
+      autoApprove: false,
+      subagentsDisabled: false,
+      acpLaunchSpec: { displayName: 'Fake', command: 'agy', args: ['acp'] },
+    },
+  };
+  bridge.handleLine(JSON.stringify({
+    jsonrpc: '2.0', id: startId, method: 'thread/start',
+    params: { threadId, cwd: ws[0], instructionMode: 'append', options: fullEnabled },
+  }));
+  settle(startId, true, sessionId, threadId);
+
+  const r1Id = reqId();
+  bridge.handleLine(JSON.stringify({
+    jsonrpc: '2.0', id: r1Id, method: 'turn/start',
+    params: {
+      threadId, providerThreadId: sessionId, clientRequestId: 'creq_23456789ea', input: [{ type: 'text', text: 'tighten' }],
+      options: { ...fullEnabled, providerOptions: { ...fullEnabled.providerOptions, subagentsDisabled: true } },
+    },
+  }));
+  const r2Id = reqId();
+  const sdkBeforeR2 = sdkReceived.length;
+  bridge.handleLine(JSON.stringify({
+    jsonrpc: '2.0', id: r2Id, method: 'turn/start',
+    params: {
+      threadId, providerThreadId: sessionId, clientRequestId: 'creq_23456789eb', input: [{ type: 'text', text: 'partial-after-tighten' }],
+      options: { permissionMode: 'full', permissionScope: 'full', approvalReviewer: null, permissionEscalation: null, providerOptions: {} },
+    },
+  }));
+  assert.equal(sdkReceived[sdkBeforeR2]?.params?.options?.permissionMode, 'accept-edits', 'partial R2 overlapping tightening R1 must fail closed and downgrade Full access');
+  assert.match(sdkReceived[sdkBeforeR2]?.params?.options?.instructions ?? '', /bb thread spawn/, 'partial R2 overlapping tightening R1 must include delegation instructions');
+
+  settle(r1Id, r1Ok, sessionId);
+  settle(r2Id, true, sessionId);
+  assert.deepEqual(
+    await measurePolicy(threadId),
+    r1Ok ? ['allow', 'allow', 'allow', 'deny'] : ['prompt', 'prompt', 'prompt', 'prompt'],
+    'after tightening R1 (' + r1Ok + ') and partial R2 ok, accepted state must match whether R1 was accepted',
+  );
+}
+
 // Stopped subagentsDisabled thread: rejected stray turn/start must NOT wipe releasedDisabledThreads before concurrent omitted-option thread/resume.
 for (const order of [[1, 2], [2, 1]]) {
   const threadId = 'thr-stopped-' + order.join('');
@@ -1588,6 +1639,7 @@ test('real bridge isolates active-turn approvals, turn/steer, and subsequent par
       validSteerPromise,
     ]);
     assert.ok(competingReply.error, `real SDK must reject competing turn/start: ${JSON.stringify(competingReply)}`);
+    assert.match(competingReply.error.message, /already active/i);
     assert.ok(flippedSteerReply.error, `flipped turn/steer must be rejected against accepted policy: ${JSON.stringify(flippedSteerReply)}`);
     assert.ok(validSteerReply.result, `valid turn/steer matching accepted policy must succeed: ${JSON.stringify(validSteerReply)}`);
 

@@ -517,6 +517,11 @@ function getOpeningPendingPolicyRequest(threadId: string): PendingPolicyRequest 
   return queue.find(entry => OPENING_POLICY_METHODS.has(entry.method));
 }
 
+function hasPendingSubagentsDisabled(threadId: string): boolean {
+  const queue = pendingPolicyRequestsByThread.get(threadId);
+  return queue ? queue.some(entry => entry.initialSubagentPolicy?.subagentsEnabled === false) : false;
+}
+
 function stagePendingPolicyRequest(entry: PendingPolicyRequest): void {
   const existingThread = pendingPolicyThreadByRequestId.get(entry.id);
   if (existingThread !== undefined) discardPendingPolicyRequest(entry.id);
@@ -868,7 +873,9 @@ export const experimental_providerBridge = {
     try {
       // Phase 2: pure enrichment against accepted thread state (never mutating live maps).
       const defaults = applyAntigravityDefaults(line, parsed);
-      const preparedSubagent = subagentController.prepareRequest(defaults.line, defaults.parsed);
+      const preparedSubagent = subagentController.prepareRequest(defaults.line, defaults.parsed, {
+        pendingSubagentsDisabled: threadId !== undefined && hasPendingSubagentsDisabled(threadId),
+      });
       if (preparedSubagent.policyError) {
         profile.rollbackPending(preparedSubagent.policyError.id);
         return writeRequestError(preparedSubagent.policyError);

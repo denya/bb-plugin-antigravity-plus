@@ -331,6 +331,7 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
   function prepareRequest(
     line: string,
     parsed?: unknown,
+    prepareOptions?: { pendingSubagentsDisabled?: boolean },
   ): {
     line: string;
     parsed: unknown;
@@ -420,11 +421,30 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
     const commit = () => {
       commitPolicyInput(policyInput);
     };
-    const outbound = transformOutboundRequest(line, request, params, nextPolicy);
+    const providerOptions = isRecord(requestOptions?.providerOptions) ? requestOptions.providerOptions : undefined;
+    const hasExplicitSubagentsSetting =
+      typeof providerOptions?.providerSubagentsEnabled === "boolean" ||
+      typeof providerOptions?.subagentsDisabled === "boolean";
+    // When an overlapping pending request tightens subagentsDisabled on the same thread, fail
+    // closed on a partial turn/start or thread/fork outbound transform so the worker cannot run
+    // unrestricted Full access if that pending request succeeds first. Accepted state still commits
+    // strictly from accepted policy + this request's own inputs.
+    const outboundPolicy: ThreadPolicy =
+      !hasExplicitSubagentsSetting &&
+      nextPolicy.subagentsEnabled &&
+      prepareOptions?.pendingSubagentsDisabled &&
+      (method === "turn/start" || method === "thread/fork")
+        ? {
+            ...nextPolicy,
+            subagentsEnabled: false,
+            approvalMode: nextPolicy.permissionMode === "full" ? { kind: "restricted-full" } : nextPolicy.approvalMode,
+          }
+        : nextPolicy;
+    const outbound = transformOutboundRequest(line, request, params, outboundPolicy);
     return {
       line: outbound.line,
       parsed: outbound.parsed,
-      providerSubagentsEnabled: nextPolicy.subagentsEnabled,
+      providerSubagentsEnabled: outboundPolicy.subagentsEnabled,
       nextPolicy,
       policyInput,
       commit,
