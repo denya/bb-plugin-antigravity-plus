@@ -40,25 +40,27 @@ resumes, forks, changes accounts, or shuts down.
   admits the original request, enriches options and instructions,
   then stages the launch before forwarding to the SDK. Roll back pending
   admission, auth state, and per-thread policy if forwarding throws.
-- Keep outbound order as `profileBindings`, `settlePendingPolicyCommit`,
-  `pendingThreadTeardowns`, `sessionInstructions`,
-  `recordNativeModes`/`presentModeControlMessage`, then `backgroundTasks`,
-  `closeOpenAssistantStream`, `quotaLimits`, and `autoCompactionTracker`.
-  Running `profileBindings` before settling policy commits and
-  `sessionInstructions` ensures a reply rewritten into `STATE_ERROR` or
-  `MISMATCH` rolls back `ThreadPolicy` and does not commit `liveThreads` or
-  drop `releasedThreads` before BB retries. Rejected async SDK replies
-  (`thread/start`, `thread/resume`, `thread/fork`, `turn/start`) restore the
-  prior request-derived `ThreadPolicy` without touching stdout-delta-derived
+- Keep outbound order as `profileBindings`, pending policy settlement
+  (`commitPendingPolicyCommit` pruning superseded older entries on success,
+  `rollbackPendingPolicyCommit` on error), `pendingThreadTeardowns`,
+  `sessionInstructions`, `recordNativeModes`/`presentModeControlMessage`, then
+  `backgroundTasks`, `closeOpenAssistantStream`, `quotaLimits`, and
+  `autoCompactionTracker`. Running `profileBindings` before settling policy
+  commits and `sessionInstructions` ensures a reply rewritten into
+  `STATE_ERROR` or `MISMATCH` rolls back `ThreadPolicy` and does not commit
+  `liveThreads` or drop `releasedThreads` before BB retries. Rejected async SDK
+  replies (`thread/start`, `thread/resume`, `thread/fork`, `turn/start`)
+  restore the prior request-derived `ThreadPolicy` without reverting past a
+  newer accepted commit or touching stdout-delta-derived
   `sandboxEscapeByThread`, while request-form `thread/stop` and `thread/discard`
   defer coordinator teardown until a non-error SDK reply arrives
   (notification-form messages with no `id` release immediately, and accepted
   teardown clears pending policy commits for that thread). Opening
   `thread/identity` markers are tracked per thread in `openingIdentityThreads`
   so interleaved multi-thread stdout frames never trigger premature
-  `onSessionEnded` teardown. The `ThreadLifecycle` registry
-  handles teardown. The SDK pairs worker identity and reset when it opens a
-  session, so the staged settings belong to that new worker.
+  `onSessionEnded` teardown. The `ThreadLifecycle` registry handles teardown.
+  The SDK pairs worker identity and reset when it opens a session, so the
+  staged settings belong to that new worker.
 - `background-tasks.ts` bounds `background-tasks.json` reads and writes to
   1 MiB through `readBoundedRegularFile`, bounds queued `pendingWrites` to 512
   entries (`BoundedMap`, evicting the oldest write if disk stays persistently

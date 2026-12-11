@@ -1046,3 +1046,237 @@ origWrite('OK\\n');
   assert.equal(result.status, 0, result.stderr || result.stdout);
   assert.match(result.stdout, /OK/);
 });
+
+test('out-of-order policy settlement across 2- and 3-request queues and synchronous throws matches latest accepted policy', posix, async t => {
+  const { root, env, stateDir } = setupFakeAgy(t, recorder);
+  const script = `
+import assert from 'node:assert/strict';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { experimental_providerBridge as bridge } from './host.ts';
+import { experimental_acpProviderBridge as sdkBridge } from '@get-bb/plugin-sdk/provider-bridge/acp';
+
+const [cwdRoot, dataDir] = process.argv.slice(1);
+const ws = [0, 1, 2, 3].map(n => {
+  const dir = join(cwdRoot, 'ws-' + n);
+  mkdirSync(dir, { recursive: true });
+  return dir;
+});
+
+const origWrite = process.stdout.write.bind(process.stdout);
+const emitted = [];
+const sdkReceived = [];
+let throwOnNextForward = false;
+process.stdout.write = chunk => {
+  const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+  for (const line of text.split('\\n')) {
+    if (line.trim()) emitted.push(JSON.parse(line));
+  }
+  return true;
+};
+const origForward = sdkBridge.handleLine;
+sdkBridge.handleLine = line => {
+  if (throwOnNextForward) {
+    throwOnNextForward = false;
+    throw new Error('simulated forward throw');
+  }
+  sdkReceived.push(JSON.parse(line));
+};
+
+bridge.start({ dataDir });
+
+const policySpecs = [
+  { autoApprove: true, promptOnSandboxEscape: false, subagentsDisabled: false, cwd: ws[0], sig: ['allow', 'allow', 'allow', 'allow'] },
+  { autoApprove: true, promptOnSandboxEscape: true, subagentsDisabled: false, cwd: ws[1], sig: ['allow', 'allow', 'prompt', 'allow'] },
+  { autoApprove: true, promptOnSandboxEscape: true, subagentsDisabled: true, cwd: ws[2], sig: ['allow', 'prompt', 'allow', 'deny'] },
+  { autoApprove: false, promptOnSandboxEscape: true, subagentsDisabled: true, cwd: ws[3], sig: ['prompt', 'prompt', 'prompt', 'deny'] },
+];
+
+function optionsFor(spec) {
+  return {
+    permissionMode: 'accept-edits',
+    permissionScope: 'workspace',
+    approvalReviewer: 'user',
+    permissionEscalation: 'ask',
+    providerOptions: {
+      autoApprove: spec.autoApprove,
+      promptOnSandboxEscape: spec.promptOnSandboxEscape,
+      subagentsDisabled: spec.subagentsDisabled,
+      acpLaunchSpec: { displayName: 'Fake', command: 'agy', args: ['acp'] },
+    },
+  };
+}
+
+let nextId = 1;
+const reqId = () => nextId++;
+
+async function probeDecision(threadId, payload) {
+  const sdkBefore = sdkReceived.length;
+  const emittedBefore = emitted.length;
+  process.stdout.write(JSON.stringify({
+    jsonrpc: '2.0',
+    id: reqId(),
+    method: 'interaction/request',
+    params: { threadId, payload },
+  }) + '\\n');
+  await Promise.resolve();
+  if (sdkReceived.length === sdkBefore + 1 && emitted.length === emittedBefore) {
+    const decision = sdkReceived.at(-1).result?.decision;
+    return decision === 'allow_once' ? 'allow' : decision;
+  }
+  assert.equal(emitted.length, emittedBefore + 1, 'unintercepted approval must forward to BB');
+  return 'prompt';
+}
+
+async function measurePolicy(threadId) {
+  const plain = await probeDecision(threadId, {
+    kind: 'approval', reason: null, availableDecisions: ['allow_once', 'deny'],
+    subject: { kind: 'command', itemId: 'cmd-' + nextId, command: 'ls', actions: [], cwd: ws[0], sessionGrant: null },
+  });
+  const fileWs1 = await probeDecision(threadId, {
+    kind: 'approval', reason: null, availableDecisions: ['allow_once', 'deny'],
+    subject: { kind: 'file_change', itemId: 'f1-' + nextId, writeScope: join(ws[1], 'a.txt'), changes: [], sessionGrant: null },
+  });
+  const fileWs2 = await probeDecision(threadId, {
+    kind: 'approval', reason: null, availableDecisions: ['allow_once', 'deny'],
+    subject: { kind: 'file_change', itemId: 'f2-' + nextId, writeScope: join(ws[2], 'b.txt'), changes: [], sessionGrant: null },
+  });
+  const subagent = await probeDecision(threadId, {
+    kind: 'approval', reason: null, availableDecisions: ['allow_once', 'deny'],
+    subject: {
+      kind: 'tool_use',
+      itemId: 'sub-' + nextId,
+      tool: 'invoke_subagent',
+      server: null,
+      summary: null,
+      presentation: { icon: { glyph: 'Bot' }, label: { pending: 'Running subagent', completed: 'Subagent finished' } },
+    },
+  });
+  return [plain, fileWs1, fileWs2, subagent];
+}
+
+function startBaselineThread(threadId, sessionId) {
+  const id = reqId();
+  bridge.handleLine(JSON.stringify({
+    jsonrpc: '2.0', id, method: 'thread/start',
+    params: { threadId, cwd: policySpecs[0].cwd, instructionMode: 'append', options: optionsFor(policySpecs[0]) },
+  }));
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'thread/identity', params: { threadId, providerThreadId: sessionId } }) + '\\n');
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'thread/delta', params: { threadId, deltas: [{ kind: 'session.reset' }] } }) + '\\n');
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result: { providerThreadId: sessionId } }) + '\\n');
+}
+
+function sendTurn(threadId, sessionId, specIndex) {
+  const id = reqId();
+  const spec = policySpecs[specIndex];
+  bridge.handleLine(JSON.stringify({
+    jsonrpc: '2.0', id, method: 'turn/start',
+    params: { threadId, providerThreadId: sessionId, cwd: spec.cwd, clientRequestId: 'creq_23456789ab', input: [{ type: 'text', text: 'go' }], options: optionsFor(spec) },
+  }));
+  return id;
+}
+
+function sendResume(threadId, sessionId, specIndex) {
+  const id = reqId();
+  const spec = policySpecs[specIndex];
+  bridge.handleLine(JSON.stringify({
+    jsonrpc: '2.0', id, method: 'thread/resume',
+    params: { threadId, providerThreadId: sessionId, cwd: spec.cwd, instructionMode: 'append', options: optionsFor(spec) },
+  }));
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'thread/identity', params: { threadId, providerThreadId: sessionId } }) + '\\n');
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'thread/delta', params: { threadId, deltas: [{ kind: 'session.reset' }] } }) + '\\n');
+  return id;
+}
+
+function settle(id, ok, sessionId) {
+  if (ok) {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result: { providerThreadId: sessionId } }) + '\\n');
+  } else {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32000, message: 'failed' } }) + '\\n');
+  }
+}
+
+function permutations(items) {
+  if (items.length <= 1) return [items];
+  const out = [];
+  for (let i = 0; i < items.length; i++) {
+    const rest = [...items.slice(0, i), ...items.slice(i + 1)];
+    for (const p of permutations(rest)) out.push([items[i], ...p]);
+  }
+  return out;
+}
+
+let caseIdx = 0;
+for (const order of permutations([1, 2])) {
+  for (const ok1 of [false, true]) {
+    for (const ok2 of [false, true]) {
+      const threadId = 'thr-2-' + (++caseIdx);
+      const sessionId = 'sess-2-' + caseIdx;
+      startBaselineThread(threadId, sessionId);
+      const ids = { 1: sendTurn(threadId, sessionId, 1), 2: sendResume(threadId, sessionId, 2) };
+      const outcomes = { 1: ok1, 2: ok2 };
+      for (const k of order) settle(ids[k], outcomes[k], sessionId);
+      const expectedIdx = ok2 ? 2 : ok1 ? 1 : 0;
+      assert.deepEqual(
+        await measurePolicy(threadId),
+        policySpecs[expectedIdx].sig,
+        '2-req order=' + order.join(',') + ' outcomes=' + ok1 + ',' + ok2 + ' expected P' + expectedIdx,
+      );
+    }
+  }
+}
+
+for (const order of permutations([1, 2, 3])) {
+  for (const ok1 of [false, true]) {
+    for (const ok2 of [false, true]) {
+      for (const ok3 of [false, true]) {
+        const threadId = 'thr-3-' + (++caseIdx);
+        const sessionId = 'sess-3-' + caseIdx;
+        startBaselineThread(threadId, sessionId);
+        const ids = {
+          1: sendTurn(threadId, sessionId, 1),
+          2: sendTurn(threadId, sessionId, 2),
+          3: sendTurn(threadId, sessionId, 3),
+        };
+        const outcomes = { 1: ok1, 2: ok2, 3: ok3 };
+        for (const k of order) settle(ids[k], outcomes[k], sessionId);
+        const expectedIdx = ok3 ? 3 : ok2 ? 2 : ok1 ? 1 : 0;
+        assert.deepEqual(
+          await measurePolicy(threadId),
+          policySpecs[expectedIdx].sig,
+          '3-req order=' + order.join(',') + ' outcomes=' + [ok1, ok2, ok3].join(',') + ' expected P' + expectedIdx,
+        );
+      }
+    }
+  }
+}
+
+for (const ok1 of [false, true]) {
+  const threadId = 'thr-throw-' + (ok1 ? 'ok' : 'fail');
+  const sessionId = 'sess-throw-' + (ok1 ? 'ok' : 'fail');
+  startBaselineThread(threadId, sessionId);
+  const id1 = sendTurn(threadId, sessionId, 1);
+  throwOnNextForward = true;
+  sendTurn(threadId, sessionId, 2);
+  assert.deepEqual(await measurePolicy(threadId), policySpecs[1].sig, 'sync throw on R2 must restore P1 while R1 stays pending');
+  settle(id1, ok1, sessionId);
+  const expectedIdx = ok1 ? 1 : 0;
+  assert.deepEqual(
+    await measurePolicy(threadId),
+    policySpecs[expectedIdx].sig,
+    'after sync throw on R2, settling R1 (' + ok1 + ') must yield P' + expectedIdx,
+  );
+}
+
+sdkBridge.handleLine = origForward;
+origWrite('OK\\n');
+`;
+  const result = spawnSync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', script, root, stateDir], {
+    cwd: fileURLToPath(new URL('..', import.meta.url)),
+    env,
+    encoding: 'utf8',
+    timeout: 20_000,
+  });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.match(result.stdout, /OK/);
+});

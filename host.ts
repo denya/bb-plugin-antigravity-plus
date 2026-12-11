@@ -472,10 +472,10 @@ function recordPendingPolicyCommit(
   previousSnapshot: ReturnType<typeof snapshotThreadPolicy>,
 ): void {
   const existingThread = pendingPolicyThreadByRequestId.get(requestId);
-  if (existingThread !== undefined) settlePendingPolicyCommit(requestId, false);
+  if (existingThread !== undefined) discardPendingPolicyCommit(requestId);
   if (pendingPolicyThreadByRequestId.size >= MAX_PENDING_POLICY_COMMITS) {
     const oldestId = pendingPolicyThreadByRequestId.keys().next().value;
-    if (oldestId !== undefined) settlePendingPolicyCommit(oldestId, false);
+    if (oldestId !== undefined) discardPendingPolicyCommit(oldestId);
   }
   let queue = pendingPolicyCommitsByThread.get(threadId);
   if (!queue) {
@@ -486,7 +486,27 @@ function recordPendingPolicyCommit(
   pendingPolicyThreadByRequestId.set(requestId, threadId);
 }
 
-function settlePendingPolicyCommit(requestId: string | number, failed: boolean): void {
+/** Commits an accepted policy reply and supersedes any older in-flight entries for the same thread. */
+function commitPendingPolicyCommit(requestId: string | number): void {
+  const threadId = pendingPolicyThreadByRequestId.get(requestId);
+  if (threadId === undefined) return;
+  const queue = pendingPolicyCommitsByThread.get(threadId);
+  if (!queue) {
+    pendingPolicyThreadByRequestId.delete(requestId);
+    return;
+  }
+  const index = queue.findIndex(entry => entry.id === requestId);
+  if (index === -1) {
+    pendingPolicyThreadByRequestId.delete(requestId);
+    return;
+  }
+  const committed = queue.splice(0, index + 1);
+  for (const entry of committed) pendingPolicyThreadByRequestId.delete(entry.id);
+  if (queue.length === 0) pendingPolicyCommitsByThread.delete(threadId);
+}
+
+/** Rolls back a rejected policy reply without reverting past any newer accepted commit. */
+function rollbackPendingPolicyCommit(requestId: string | number): void {
   const threadId = pendingPolicyThreadByRequestId.get(requestId);
   if (threadId === undefined) return;
   pendingPolicyThreadByRequestId.delete(requestId);
@@ -495,13 +515,25 @@ function settlePendingPolicyCommit(requestId: string | number, failed: boolean):
   const index = queue.findIndex(entry => entry.id === requestId);
   if (index === -1) return;
   const [removed] = queue.splice(index, 1);
-  if (failed && removed) {
+  if (removed) {
     if (index < queue.length) {
       queue[index]!.previousSnapshot = removed.previousSnapshot;
     } else {
       restoreThreadPolicy(removed.previousSnapshot);
     }
   }
+  if (queue.length === 0) pendingPolicyCommitsByThread.delete(threadId);
+}
+
+/** Removes a single tracked entry without superseding older entries or restoring policy. */
+function discardPendingPolicyCommit(requestId: string | number): void {
+  const threadId = pendingPolicyThreadByRequestId.get(requestId);
+  if (threadId === undefined) return;
+  pendingPolicyThreadByRequestId.delete(requestId);
+  const queue = pendingPolicyCommitsByThread.get(threadId);
+  if (!queue) return;
+  const index = queue.findIndex(entry => entry.id === requestId);
+  if (index !== -1) queue.splice(index, 1);
   if (queue.length === 0) pendingPolicyCommitsByThread.delete(threadId);
 }
 
@@ -530,7 +562,11 @@ function processBridgeOutputLine(line: string): string[] {
     (typeof message.id === "string" || typeof message.id === "number") &&
     ("result" in message || "error" in message)
   ) {
-    settlePendingPolicyCommit(message.id, Boolean(message.error));
+    if (message.error) {
+      rollbackPendingPolicyCommit(message.id);
+    } else {
+      commitPendingPolicyCommit(message.id);
+    }
     const pendingTeardown = pendingThreadTeardowns.get(message.id);
     if (pendingTeardown) {
       pendingThreadTeardowns.delete(message.id);
@@ -825,6 +861,7 @@ export const experimental_providerBridge = {
     if (profileError) return writeRequestError(profileError);
 
     let policySnapshot: ReturnType<typeof snapshotThreadPolicy> | null = null;
+    let recordedPendingPolicy = false;
     try {
       // Phase 2: pure enrichment. Policy maps stay untouched until the request is accepted.
       const defaults = applyAntigravityDefaults(line, parsed);
@@ -856,6 +893,7 @@ export const experimental_providerBridge = {
       rememberHostThreadMetadata(defaults.parsed);
       if (trackAsyncPolicyRollback && threadId !== undefined && policySnapshot !== null) {
         recordPendingPolicyCommit(id, threadId, policySnapshot);
+        recordedPendingPolicy = true;
       }
       const outboundLine = mapPromptMode(
         enriched === null ? line : JSON.stringify(enriched),
@@ -871,7 +909,7 @@ export const experimental_providerBridge = {
       warnIfNativeAutoUnavailable(enriched);
       experimental_acpProviderBridge.handleLine(outboundLine);
     } catch (error) {
-      if (hasRequestId) settlePendingPolicyCommit(id, false);
+      if (recordedPendingPolicy && hasRequestId) discardPendingPolicyCommit(id);
       if (policySnapshot) restoreThreadPolicy(policySnapshot);
       if (!hasRequestId) throw error;
       profile.rollbackPending(id);
