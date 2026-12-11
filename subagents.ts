@@ -48,6 +48,12 @@ export interface ThreadPolicy {
   readonly permissionEscalation?: string | null;
 }
 
+export interface PendingSubagentPolicyInput {
+  readonly method: "thread/start" | "thread/resume" | "thread/fork" | "turn/start";
+  readonly threadId: string;
+  readonly requestOptions: Record<string, unknown> | undefined;
+}
+
 export type ApprovalDecision =
   | { readonly kind: "forward" }
   | { readonly kind: "deny" }
@@ -310,19 +316,16 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
     policies.delete(threadId);
   }
 
-  function snapshotThread(threadId: string) {
-    return {
-      threadId,
-      policy: policies.get(threadId),
-      wasReleasedDisabled: releasedDisabledThreads.has(threadId),
-    };
-  }
-
-  function restoreThread(snapshot: ReturnType<typeof snapshotThread>): void {
-    if (snapshot.policy !== undefined) policies.set(snapshot.threadId, snapshot.policy);
-    else policies.delete(snapshot.threadId);
-    if (snapshot.wasReleasedDisabled) releasedDisabledThreads.add(snapshot.threadId);
-    else releasedDisabledThreads.delete(snapshot.threadId);
+  function commitPolicyInput(input: PendingSubagentPolicyInput): ThreadPolicy {
+    const nextPolicy = resolveNextPolicy(
+      input.method,
+      input.requestOptions,
+      policies.get(input.threadId),
+      releasedDisabledThreads.has(input.threadId),
+    );
+    releasedDisabledThreads.delete(input.threadId);
+    policies.set(input.threadId, nextPolicy);
+    return nextPolicy;
   }
 
   function prepareRequest(
@@ -333,6 +336,8 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
     parsed: unknown;
     providerSubagentsEnabled: boolean;
     policyError?: PolicyRequestError;
+    nextPolicy?: ThreadPolicy;
+    policyInput?: PendingSubagentPolicyInput;
     commit: () => void;
   } {
     const noop = () => {};
@@ -407,15 +412,21 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
       };
     }
 
+    const policyInput: PendingSubagentPolicyInput = {
+      method: method as PendingSubagentPolicyInput["method"],
+      threadId,
+      requestOptions,
+    };
     const commit = () => {
-      releasedDisabledThreads.delete(threadId);
-      policies.set(threadId, nextPolicy);
+      commitPolicyInput(policyInput);
     };
     const outbound = transformOutboundRequest(line, request, params, nextPolicy);
     return {
       line: outbound.line,
       parsed: outbound.parsed,
       providerSubagentsEnabled: nextPolicy.subagentsEnabled,
+      nextPolicy,
+      policyInput,
       commit,
     };
   }
@@ -453,10 +464,11 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
   function decideApproval(
     message: unknown,
     isSandboxEscape?: (payload: Record<string, unknown>, threadId: string) => boolean,
+    fallbackPolicyForThread?: (threadId: string) => ThreadPolicy | undefined,
   ): ApprovalDecision {
     const envelope = parseApprovalEnvelope(message);
     if (!envelope) return { kind: "forward" };
-    const policy = policies.get(envelope.threadId);
+    const policy = policies.get(envelope.threadId) ?? fallbackPolicyForThread?.(envelope.threadId);
     if (!policy) return { kind: "forward" };
 
     if (!policy.subagentsEnabled && isNativeSubagentSubject(envelope.subject)) {
@@ -519,9 +531,8 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
 
   return {
     prepareRequest,
+    commitPolicyInput,
     rememberAndTransformRequest,
-    snapshotThread,
-    restoreThread,
     getThreadPolicy,
     isSubagentsDisabled,
     usesRestrictedFullAccess,

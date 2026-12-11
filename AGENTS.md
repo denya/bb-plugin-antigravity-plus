@@ -37,25 +37,31 @@ resumes, forks, changes accounts, or shuts down.
   changes so active turns keep their approval rules, and stays free of `fs`,
   subprocesses, and `as any`.
 - `host.ts` rejects empty (0-byte) `localImage` attachments before admission,
-  admits the original request, enriches options and instructions,
-  then stages the launch before forwarding to the SDK. Roll back pending
-  admission, auth state, and per-thread policy if forwarding throws.
+  admits the original request, enriches options and instructions strictly
+  against accepted thread state (`subagents.ts` and
+  `extractHostThreadMetadataInput`), then stages the launch and
+  `pendingPolicyRequestsByThread` before forwarding to the SDK. Live accepted
+  `ThreadPolicy`, `releasedDisabledThreads`, `threadCwds`, and
+  `commandDescriptionsThreads` stay untouched until a non-error SDK reply
+  arrives (with `decideApproval` falling back to an opening pending request
+  only when no accepted policy exists yet), and `mapPromptMode` receives
+  `nativeAutoAvailable: false` directly on `thread/start|resume|fork` while
+  `thread/identity` clears stale `nativeAutoOffered` before the new worker's
+  snapshot arrives. Discard pending admission, auth state, and pending policy
+  entries if forwarding throws.
 - Keep outbound order as `profileBindings`, pending policy settlement
-  (`commitPendingPolicyCommit` pruning superseded older entries on success,
-  `rollbackPendingPolicyCommit` on error), `pendingThreadTeardowns`,
+  (`commitPendingPolicyRequest` pruning superseded older entries and applying
+  only the accepted request's inputs on top of accepted state, or
+  `discardPendingPolicyRequest` on error), `pendingThreadTeardowns`,
   `sessionInstructions`, `recordNativeModes`/`presentModeControlMessage`, then
   `backgroundTasks`, `closeOpenAssistantStream`, `quotaLimits`, and
-  `autoCompactionTracker`. Running `profileBindings` before settling policy
-  commits and `sessionInstructions` ensures a reply rewritten into
-  `STATE_ERROR` or `MISMATCH` rolls back `ThreadPolicy` and does not commit
-  `liveThreads` or drop `releasedThreads` before BB retries. Rejected async SDK
-  replies (`thread/start`, `thread/resume`, `thread/fork`, `turn/start`)
-  restore the prior request-derived `ThreadPolicy` without reverting past a
-  newer accepted commit or touching stdout-delta-derived
-  `sandboxEscapeByThread`, while request-form `thread/stop` and `thread/discard`
-  defer coordinator teardown until a non-error SDK reply arrives
-  (notification-form messages with no `id` release immediately, and accepted
-  teardown clears pending policy commits for that thread). Opening
+  `autoCompactionTracker`. Running `profileBindings` before settling pending
+  policy and `sessionInstructions` ensures a reply rewritten into `STATE_ERROR`
+  or `MISMATCH` discards pending policy and does not commit `liveThreads` or
+  drop `releasedThreads` before BB retries. Request-form `thread/stop` and
+  `thread/discard` defer coordinator teardown until a non-error SDK reply
+  arrives (notification-form messages with no `id` release immediately, and
+  accepted teardown clears pending policy requests for that thread). Opening
   `thread/identity` markers are tracked per thread in `openingIdentityThreads`
   so interleaved multi-thread stdout frames never trigger premature
   `onSessionEnded` teardown. The `ThreadLifecycle` registry handles teardown.

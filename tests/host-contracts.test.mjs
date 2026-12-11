@@ -372,6 +372,21 @@ bridge.handleLine(JSON.stringify({
   },
 }));
 assert.equal(forwarded.at(-1).params.options.sessionOptions.mode, 'accept-edits', 'thread/resume must not reuse stale nativeAutoOffered');
+
+// 4. If that thread/resume fails, the surviving active session still keeps its nativeAutoOffered capability.
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 3, error: { code: -32000, message: 'resume failed' } }) + '\\n');
+bridge.handleLine(JSON.stringify({
+  jsonrpc: '2.0', id: 4, method: 'turn/start',
+  params: {
+    threadId: 'thr-auto', providerThreadId: 'sess-auto', clientRequestId: 'creq_auto_2',
+    input: [{ type: 'text', text: 'after failed resume' }],
+    options: {
+      permissionMode: 'auto', permissionScope: 'workspace', approvalReviewer: 'user', permissionEscalation: 'ask',
+      providerOptions: {},
+    },
+  },
+}));
+assert.equal(forwarded.at(-1).params.options.sessionOptions.mode, 'auto', 'failed thread/resume must not clear surviving worker nativeAutoOffered');
 sdkBridge.handleLine = origForward;
 origWrite('OK\\n');
 `;
@@ -1183,17 +1198,39 @@ function sendResume(threadId, sessionId, specIndex) {
     jsonrpc: '2.0', id, method: 'thread/resume',
     params: { threadId, providerThreadId: sessionId, cwd: spec.cwd, instructionMode: 'append', options: optionsFor(spec) },
   }));
-  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'thread/identity', params: { threadId, providerThreadId: sessionId } }) + '\\n');
-  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'thread/delta', params: { threadId, deltas: [{ kind: 'session.reset' }] } }) + '\\n');
   return id;
 }
 
-function settle(id, ok, sessionId) {
+function settle(id, ok, sessionId, threadIdForIdentity) {
   if (ok) {
+    if (threadIdForIdentity) {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'thread/identity', params: { threadId: threadIdForIdentity, providerThreadId: sessionId } }) + '\\n');
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'thread/delta', params: { threadId: threadIdForIdentity, deltas: [{ kind: 'session.reset' }] } }) + '\\n');
+    }
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result: { providerThreadId: sessionId } }) + '\\n');
   } else {
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32000, message: 'failed' } }) + '\\n');
   }
+}
+
+function measureCommandDescriptionEnabled(threadId) {
+  const before = emitted.length;
+  process.stdout.write(JSON.stringify({
+    jsonrpc: '2.0',
+    method: 'thread/delta',
+    params: {
+      threadId,
+      deltas: [{
+        kind: 'item.close',
+        key: { providerItemId: 'desc-' + reqId() },
+        status: 'completed',
+        item: { type: 'command', command: 'echo raw-cmd' },
+        presentation: { title: 'Friendly summary', detail: 'echo raw-cmd' },
+      }],
+    },
+  }) + '\\n');
+  const outMsg = emitted.slice(before).find(m => m.method === 'thread/delta');
+  return outMsg?.params?.deltas?.[0]?.presentation?.title === 'Friendly summary';
 }
 
 function permutations(items) {
@@ -1214,8 +1251,9 @@ for (const order of permutations([1, 2])) {
       const sessionId = 'sess-2-' + caseIdx;
       startBaselineThread(threadId, sessionId);
       const ids = { 1: sendTurn(threadId, sessionId, 1), 2: sendResume(threadId, sessionId, 2) };
+      assert.deepEqual(await measurePolicy(threadId), policySpecs[0].sig, 'pending R1/R2 must not override accepted P0 while in flight');
       const outcomes = { 1: ok1, 2: ok2 };
-      for (const k of order) settle(ids[k], outcomes[k], sessionId);
+      for (const k of order) settle(ids[k], outcomes[k], sessionId, k === 2 ? threadId : undefined);
       const expectedIdx = ok2 ? 2 : ok1 ? 1 : 0;
       assert.deepEqual(
         await measurePolicy(threadId),
@@ -1258,13 +1296,209 @@ for (const ok1 of [false, true]) {
   const id1 = sendTurn(threadId, sessionId, 1);
   throwOnNextForward = true;
   sendTurn(threadId, sessionId, 2);
-  assert.deepEqual(await measurePolicy(threadId), policySpecs[1].sig, 'sync throw on R2 must restore P1 while R1 stays pending');
+  assert.deepEqual(await measurePolicy(threadId), policySpecs[0].sig, 'while R1 is pending and R2 throws, accepted P0 must govern');
   settle(id1, ok1, sessionId);
   const expectedIdx = ok1 ? 1 : 0;
   assert.deepEqual(
     await measurePolicy(threadId),
     policySpecs[expectedIdx].sig,
     'after sync throw on R2, settling R1 (' + ok1 + ') must yield P' + expectedIdx,
+  );
+}
+
+// Partial overlapping turn/start must inherit accepted P0 (not unaccepted R1) across approval mode, subagentsDisabled, cwd, and commandDescriptionsEnabled.
+for (const variant of [
+  {
+    label: 'ask-to-autoall',
+    baseCwd: ws[2],
+    baseOptions: {
+      permissionMode: 'accept-edits', permissionScope: 'workspace', approvalReviewer: 'user', permissionEscalation: 'ask',
+      providerOptions: { autoApprove: false, promptOnSandboxEscape: true, subagentsDisabled: true, commandDescriptionsEnabled: true, acpLaunchSpec: { displayName: 'Fake', command: 'agy', args: ['acp'] } },
+    },
+    baseSig: ['prompt', 'prompt', 'prompt', 'deny'],
+    r1Cwd: ws[0],
+    r1Options: {
+      permissionMode: 'accept-edits', permissionScope: 'workspace', approvalReviewer: 'user', permissionEscalation: 'ask',
+      providerOptions: { autoApprove: true, promptOnSandboxEscape: false, subagentsDisabled: false, commandDescriptionsEnabled: false, acpLaunchSpec: { displayName: 'Fake', command: 'agy', args: ['acp'] } },
+    },
+    r1Sig: ['allow', 'allow', 'allow', 'allow'],
+  },
+  {
+    label: 'sandbox-cwd-ws2-to-ws1',
+    baseCwd: ws[2],
+    baseOptions: {
+      permissionMode: 'accept-edits', permissionScope: 'workspace', approvalReviewer: 'user', permissionEscalation: 'ask',
+      providerOptions: { autoApprove: true, promptOnSandboxEscape: true, subagentsDisabled: true, commandDescriptionsEnabled: true, acpLaunchSpec: { displayName: 'Fake', command: 'agy', args: ['acp'] } },
+    },
+    baseSig: ['allow', 'prompt', 'allow', 'deny'],
+    r1Cwd: ws[1],
+    r1Options: {
+      permissionMode: 'accept-edits', permissionScope: 'workspace', approvalReviewer: 'user', permissionEscalation: 'ask',
+      providerOptions: { autoApprove: true, promptOnSandboxEscape: true, subagentsDisabled: false, commandDescriptionsEnabled: false, acpLaunchSpec: { displayName: 'Fake', command: 'agy', args: ['acp'] } },
+    },
+    r1Sig: ['allow', 'allow', 'prompt', 'allow'],
+  },
+]) {
+  for (const scenario of [
+    { name: 'R1-fail-then-R2-ok', order: [1, 2], ok1: false, ok2: true, expectAcceptedR1: false },
+    { name: 'R2-ok-then-R1-fail', order: [2, 1], ok1: false, ok2: true, expectAcceptedR1: false },
+    { name: 'R1-ok-then-R2-ok', order: [1, 2], ok1: true, ok2: true, expectAcceptedR1: true },
+  ]) {
+    const tag = variant.label + '-' + scenario.name;
+    const threadId = 'thr-partial-' + tag;
+    const sessionId = 'sess-partial-' + tag;
+    const startId = reqId();
+    bridge.handleLine(JSON.stringify({
+      jsonrpc: '2.0', id: startId, method: 'thread/start',
+      params: { threadId, cwd: variant.baseCwd, instructionMode: 'append', options: variant.baseOptions },
+    }));
+    settle(startId, true, sessionId, threadId);
+    assert.deepEqual(await measurePolicy(threadId), variant.baseSig);
+    assert.equal(measureCommandDescriptionEnabled(threadId), true);
+
+    // Escalated R1 is pending (not accepted yet).
+    const id1 = reqId();
+    bridge.handleLine(JSON.stringify({
+      jsonrpc: '2.0', id: id1, method: 'turn/start',
+      params: { threadId, providerThreadId: sessionId, cwd: variant.r1Cwd, clientRequestId: 'creq_23456789ca', input: [{ type: 'text', text: 'escalated' }], options: variant.r1Options },
+    }));
+
+    // While R1 is pending, active approvals and turn/steer MUST enforce accepted P0, not R1.
+    assert.deepEqual(await measurePolicy(threadId), variant.baseSig, tag + ': active approvals must ignore pending R1');
+    const steerFlippedId = reqId();
+    const emittedBeforeFlippedSteer = emitted.length;
+    bridge.handleLine(JSON.stringify({
+      jsonrpc: '2.0', id: steerFlippedId, method: 'turn/steer',
+      params: { threadId, providerThreadId: sessionId, expectedTurnId: 'turn-1', clientRequestId: 'creq_23456789cb', input: [{ type: 'text', text: 'flip' }], options: variant.r1Options },
+    }));
+    assert.ok(emitted.slice(emittedBeforeFlippedSteer).some(m => m.id === steerFlippedId && m.error), tag + ': steer matching pending R1 must fail against accepted P0');
+    const steerSameId = reqId();
+    const sdkBeforeSameSteer = sdkReceived.length;
+    bridge.handleLine(JSON.stringify({
+      jsonrpc: '2.0', id: steerSameId, method: 'turn/steer',
+      params: { threadId, providerThreadId: sessionId, expectedTurnId: 'turn-1', clientRequestId: 'creq_23456789cc', input: [{ type: 'text', text: 'keep' }], options: variant.baseOptions },
+    }));
+    assert.equal(sdkReceived.length, sdkBeforeSameSteer + 1, tag + ': steer matching accepted P0 must forward');
+
+    // Partial R2 omits permissionMode, permissionEscalation, autoApprove, subagentsDisabled, cwd, commandDescriptionsEnabled.
+    const id2 = reqId();
+    const sdkBeforeR2 = sdkReceived.length;
+    bridge.handleLine(JSON.stringify({
+      jsonrpc: '2.0', id: id2, method: 'turn/start',
+      params: { threadId, providerThreadId: sessionId, clientRequestId: 'creq_23456789cd', input: [{ type: 'text', text: 'partial' }], options: { providerOptions: {} } },
+    }));
+    const outboundR2 = sdkReceived[sdkBeforeR2];
+    assert.match(
+      outboundR2?.params?.options?.instructions ?? '',
+      /bb thread spawn/,
+      tag + ': partial R2 outbound request must keep subagent delegation instructions from accepted P0',
+    );
+
+    const ids = { 1: id1, 2: id2 };
+    const outcomes = { 1: scenario.ok1, 2: scenario.ok2 };
+    for (const k of scenario.order) settle(ids[k], outcomes[k], sessionId);
+
+    if (scenario.expectAcceptedR1) {
+      assert.deepEqual(await measurePolicy(threadId), variant.r1Sig, tag + ': accepted R1 then partial R2 inherits accepted P1');
+      assert.equal(measureCommandDescriptionEnabled(threadId), false, tag + ': accepted R1 then partial R2 inherits commandDescriptionsEnabled=false');
+    } else {
+      assert.deepEqual(await measurePolicy(threadId), variant.baseSig, tag + ': rejected R1 must not leak policy or cwd into partial R2');
+      assert.equal(measureCommandDescriptionEnabled(threadId), true, tag + ': rejected R1 must not leak commandDescriptionsEnabled into partial R2');
+    }
+  }
+}
+
+// Partial turn/start overlapping escalated R1 on Full + subagentsDisabled must preserve restricted-full workspace downgrade.
+{
+  const threadId = 'thr-partial-full';
+  const sessionId = 'sess-partial-full';
+  const startId = reqId();
+  const fullDisabled = {
+    permissionMode: 'full',
+    permissionScope: 'full',
+    approvalReviewer: null,
+    permissionEscalation: null,
+    providerOptions: {
+      autoApprove: false,
+      subagentsDisabled: true,
+      acpLaunchSpec: { displayName: 'Fake', command: 'agy', args: ['acp'] },
+    },
+  };
+  bridge.handleLine(JSON.stringify({
+    jsonrpc: '2.0', id: startId, method: 'thread/start',
+    params: { threadId, cwd: ws[0], instructionMode: 'append', options: fullDisabled },
+  }));
+  settle(startId, true, sessionId, threadId);
+
+  const r1Id = reqId();
+  bridge.handleLine(JSON.stringify({
+    jsonrpc: '2.0', id: r1Id, method: 'turn/start',
+    params: {
+      threadId, providerThreadId: sessionId, clientRequestId: 'creq_23456789ce', input: [{ type: 'text', text: 're-enable' }],
+      options: { ...fullDisabled, providerOptions: { ...fullDisabled.providerOptions, subagentsDisabled: false } },
+    },
+  }));
+  const r2Id = reqId();
+  const sdkBeforeR2 = sdkReceived.length;
+  bridge.handleLine(JSON.stringify({
+    jsonrpc: '2.0', id: r2Id, method: 'turn/start',
+    params: { threadId, providerThreadId: sessionId, clientRequestId: 'creq_23456789cf', input: [{ type: 'text', text: 'partial-full' }], options: { providerOptions: {} } },
+  }));
+  assert.equal(sdkReceived[sdkBeforeR2]?.params?.options?.permissionMode, 'accept-edits', 'partial R2 must keep restricted-full downgrade from accepted P0');
+  settle(r1Id, false, sessionId);
+  settle(r2Id, true, sessionId);
+  assert.deepEqual(await measurePolicy(threadId), ['allow', 'allow', 'allow', 'deny'], 'rejected R1 must not drop restricted-full enforcement on accepted partial R2');
+}
+
+// Stopped subagentsDisabled thread: rejected stray turn/start must NOT wipe releasedDisabledThreads before concurrent omitted-option thread/resume.
+for (const order of [[1, 2], [2, 1]]) {
+  const threadId = 'thr-stopped-' + order.join('');
+  const sessionId = 'sess-stopped-' + order.join('');
+  const startId = reqId();
+  bridge.handleLine(JSON.stringify({
+    jsonrpc: '2.0', id: startId, method: 'thread/start',
+    params: { threadId, cwd: ws[0], instructionMode: 'append', options: optionsFor(policySpecs[2]) },
+  }));
+  settle(startId, true, sessionId, threadId);
+  const stopId = reqId();
+  bridge.handleLine(JSON.stringify({ jsonrpc: '2.0', id: stopId, method: 'thread/stop', params: { threadId } }));
+  settle(stopId, true, sessionId);
+
+  // Stray R1 tries to re-enable subagents while thread is stopped.
+  const id1 = reqId();
+  bridge.handleLine(JSON.stringify({
+    jsonrpc: '2.0', id: id1, method: 'turn/start',
+    params: { threadId, providerThreadId: sessionId, clientRequestId: 'creq_23456789cg', input: [{ type: 'text', text: 'stray' }], options: optionsFor(policySpecs[0]) },
+  }));
+  // Stray pending turn/start must NOT activate auto-all approval on a stopped thread.
+  assert.deepEqual(await measurePolicy(threadId), ['prompt', 'prompt', 'prompt', 'prompt'], 'stray pending turn/start must not activate on stopped thread');
+
+  // Concurrent omitted-option thread/resume must still read releasedDisabledThreads and keep subagentsDisabled.
+  const id2 = reqId();
+  const sdkBeforeResume = sdkReceived.length;
+  bridge.handleLine(JSON.stringify({
+    jsonrpc: '2.0', id: id2, method: 'thread/resume',
+    params: {
+      threadId, providerThreadId: sessionId, cwd: ws[0], instructionMode: 'append',
+      options: {
+        permissionMode: 'accept-edits', permissionScope: 'workspace', approvalReviewer: 'user', permissionEscalation: 'ask',
+        providerOptions: { autoApprove: false, acpLaunchSpec: { displayName: 'Fake', command: 'agy', args: ['acp'] } },
+      },
+    },
+  }));
+  assert.match(
+    sdkReceived[sdkBeforeResume]?.params?.options?.instructions ?? '',
+    /bb thread spawn/,
+    'omitted-option thread/resume must still receive delegation instructions from releasedDisabledThreads',
+  );
+
+  const ids = { 1: id1, 2: id2 };
+  const outcomes = { 1: false, 2: true };
+  for (const k of order) settle(ids[k], outcomes[k], sessionId, k === 2 ? threadId : undefined);
+  assert.deepEqual(
+    await measurePolicy(threadId),
+    ['prompt', 'prompt', 'prompt', 'deny'],
+    'stopped-thread order=' + order.join(',') + ' must preserve subagentsDisabled on accepted omitted-option resume',
   );
 }
 
@@ -1279,4 +1513,120 @@ origWrite('OK\\n');
   });
   assert.equal(result.status, 0, result.stderr || result.stdout);
   assert.match(result.stdout, /OK/);
+});
+
+test('real bridge isolates active-turn approvals, turn/steer, and subsequent partial turns from a competing rejected turn/start', posix, async t => {
+  const { root, env } = setupFakeAgy(t, fakeAcp);
+  await withHost(env, async ({ call, waitFor, reply, messages }) => {
+    const base = sessionParams(root, 'real-overlap-isolation');
+    const askDisabledOptions = {
+      ...base.options,
+      permissionMode: 'accept-edits',
+      permissionEscalation: 'ask',
+      providerOptions: {
+        ...base.options.providerOptions,
+        autoApprove: false,
+        promptOnSandboxEscape: true,
+        subagentsDisabled: true,
+        commandDescriptionsEnabled: true,
+      },
+    };
+    const started = await call('thread/start', { ...base, options: askDisabledOptions });
+    const providerThreadId = started.result?.providerThreadId;
+    assert.ok(providerThreadId, JSON.stringify(started));
+
+    const escalatedOptions = {
+      ...askDisabledOptions,
+      providerOptions: {
+        ...askDisabledOptions.providerOptions,
+        autoApprove: true,
+        promptOnSandboxEscape: false,
+        subagentsDisabled: false,
+        commandDescriptionsEnabled: false,
+      },
+    };
+
+    // Start an active turn that pauses on a permission prompt so the turn remains open in the real SDK.
+    const beforeTurn = messages.length;
+    const activeTurn = await call('turn/start', {
+      ...base,
+      providerThreadId,
+      clientRequestId: 'creq_23456789da',
+      input: [{ type: 'text', text: 'test' }],
+      options: askDisabledOptions,
+    });
+    assert.ok(activeTurn.result, JSON.stringify(activeTurn));
+    const pendingPrompt = await waitFor(m => messages.indexOf(m) >= beforeTurn && m.method === 'interaction/request');
+
+    // Send a competing escalated turn/start and concurrently send steers without awaiting the competing turn first.
+    const competingPromise = call('turn/start', {
+      ...base,
+      providerThreadId,
+      clientRequestId: 'creq_23456789db',
+      input: [{ type: 'text', text: 'competing escalated' }],
+      options: escalatedOptions,
+    });
+    const flippedSteerPromise = call('turn/steer', {
+      ...base,
+      providerThreadId,
+      expectedTurnId: 'turn-1',
+      clientRequestId: 'creq_23456789dc',
+      input: [{ type: 'text', text: 'flipped steer' }],
+      options: escalatedOptions,
+    });
+    const validSteerPromise = call('turn/steer', {
+      ...base,
+      providerThreadId,
+      expectedTurnId: 'turn-1',
+      clientRequestId: 'creq_23456789dd',
+      input: [{ type: 'text', text: 'valid steer' }],
+      options: askDisabledOptions,
+    });
+    const [competingReply, flippedSteerReply, validSteerReply] = await Promise.all([
+      competingPromise,
+      flippedSteerPromise,
+      validSteerPromise,
+    ]);
+    assert.ok(competingReply.error, `real SDK must reject competing turn/start: ${JSON.stringify(competingReply)}`);
+    assert.ok(flippedSteerReply.error, `flipped turn/steer must be rejected against accepted policy: ${JSON.stringify(flippedSteerReply)}`);
+    assert.ok(validSteerReply.result, `valid turn/steer matching accepted policy must succeed: ${JSON.stringify(validSteerReply)}`);
+
+    // Resolve the active turn's prompt and the steered prompt so the turn completes cleanly.
+    reply(pendingPrompt.id, { decision: 'allow_once', grantedPermissions: null });
+    const steeredPrompt = await waitFor(m => messages.indexOf(m) > messages.indexOf(pendingPrompt) && m.method === 'interaction/request');
+    reply(steeredPrompt.id, { decision: 'allow_once', grantedPermissions: null });
+    const afterSteered = messages.indexOf(steeredPrompt);
+    await waitFor(m => messages.indexOf(m) > afterSteered && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+
+    // A subsequent partial turn/start omitting subagentsDisabled, autoApprove, and commandDescriptionsEnabled must inherit accepted policy (not rejected competing turn).
+    const partialOptions = {
+      ...base.options,
+      providerOptions: { acpLaunchSpec: base.options.providerOptions.acpLaunchSpec },
+    };
+    const beforeSubagent = messages.length;
+    const partialSubagentTurn = await call('turn/start', {
+      ...base,
+      providerThreadId,
+      clientRequestId: 'creq_23456789de',
+      input: [{ type: 'text', text: 'subagent-test' }],
+      options: partialOptions,
+    });
+    assert.ok(partialSubagentTurn.result, JSON.stringify(partialSubagentTurn));
+    const subagentResult = await waitFor(m => messages.indexOf(m) >= beforeSubagent && m.params?.deltas?.some(d => d.kind === 'item.textDelta'));
+    assert.match(JSON.stringify(subagentResult), /\\"optionId\\":\\"no\\"/, 'partial turn after rejected competing turn must still deny invoke_subagent');
+    await waitFor(m => messages.indexOf(m) >= beforeSubagent && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+
+    const beforeDesc = messages.length;
+    const partialDescTurn = await call('turn/start', {
+      ...base,
+      providerThreadId,
+      clientRequestId: 'creq_23456789df',
+      input: [{ type: 'text', text: 'phantom-stdout-test long-command-test' }],
+      options: partialOptions,
+    });
+    assert.ok(partialDescTurn.result, JSON.stringify(partialDescTurn));
+    await waitFor(m => messages.indexOf(m) >= beforeDesc && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+    const close = messages.slice(beforeDesc).flatMap(m => m.params?.deltas ?? []).find(d => d.kind === 'item.close' && d.item?.type === 'command');
+    assert.equal(close?.presentation?.title, 'Read upstream PR #31', 'partial turn must preserve accepted commandDescriptionsEnabled=true');
+  });
 });

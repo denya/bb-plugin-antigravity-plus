@@ -7,7 +7,7 @@ import { ANTIGRAVITY_ACP_DIALECT_ID, antigravityAcpDialect, applyThreadCommandDe
 import { jsonlOutput, presentModeControlMessage } from "./mode-controls.ts";
 import { mapPromptMode } from "./prompt-mode.ts";
 import { createProfileBindings } from "./profile-bindings.ts";
-import { createSubagentController } from "./subagents.ts";
+import { createSubagentController, type PendingSubagentPolicyInput, type ThreadPolicy } from "./subagents.ts";
 import { BoundedMap, BoundedSet, sanitizeSubprocessEnv } from "./runtime-primitives.ts";
 import { readSwarmBoard, readSwarmScreenshot } from "./swarm-board.ts";
 import { hostContract } from "./swarm-contract.ts";
@@ -254,18 +254,22 @@ function warnIfNativeAutoUnavailable(request: any): void {
   })}\n`);
 }
 
-function rememberHostThreadMetadata(request: any) {
+interface PendingHostMetadataInput {
+  readonly clearNativeAutoOffered: boolean;
+  readonly cwd?: string;
+  readonly commandDescriptionsEnabled?: boolean;
+}
+
+function extractHostThreadMetadataInput(request: any): PendingHostMetadataInput {
   const method = request?.method;
   const params = request?.params;
-  if (!params || typeof params !== "object" || typeof params.threadId !== "string") return;
-
-  if (method === "thread/start" || method === "thread/resume" || method === "thread/fork") {
-    nativeAutoOffered.delete(params.threadId);
+  if (!params || typeof params !== "object" || typeof params.threadId !== "string") {
+    return { clearNativeAutoOffered: false };
   }
 
-  if (typeof params.cwd === "string" && params.cwd.trim().length > 0) {
-    threadCwds.set(params.threadId, resolve(params.cwd));
-  }
+  const clearNativeAutoOffered =
+    method === "thread/start" || method === "thread/resume" || method === "thread/fork";
+  const cwd = typeof params.cwd === "string" && params.cwd.trim().length > 0 ? resolve(params.cwd) : undefined;
 
   const schema = method === "thread/start" ? threadStartParamsSchema
     : method === "thread/resume" ? threadResumeParamsSchema
@@ -279,17 +283,40 @@ function rememberHostThreadMetadata(request: any) {
       ? params.options
       : null;
 
-  if (options && typeof options === "object") {
-    const providerOptions = options.providerOptions;
-    if (typeof providerOptions?.commandDescriptionsEnabled === "boolean") {
-      commandDescriptionsThreads.set(params.threadId, providerOptions.commandDescriptionsEnabled);
-    }
+  const commandDescriptionsEnabled =
+    options && typeof options === "object" && typeof options.providerOptions?.commandDescriptionsEnabled === "boolean"
+      ? options.providerOptions.commandDescriptionsEnabled
+      : undefined;
+
+  return {
+    clearNativeAutoOffered,
+    ...(cwd !== undefined ? { cwd } : {}),
+    ...(commandDescriptionsEnabled !== undefined ? { commandDescriptionsEnabled } : {}),
+  };
+}
+
+function applyHostThreadMetadataInput(
+  threadId: string,
+  input: PendingHostMetadataInput,
+  { clearNativeAuto = false }: { clearNativeAuto?: boolean } = {},
+): void {
+  if (clearNativeAuto && input.clearNativeAutoOffered) {
+    nativeAutoOffered.delete(threadId);
+  }
+  if (input.cwd !== undefined) {
+    threadCwds.set(threadId, input.cwd);
+  }
+  if (input.commandDescriptionsEnabled !== undefined) {
+    commandDescriptionsThreads.set(threadId, input.commandDescriptionsEnabled);
   }
 }
 
 export function rememberApprovalSetting(request: any) {
   subagentController.rememberAndTransformRequest("", request);
-  rememberHostThreadMetadata(request);
+  const threadId = request?.params?.threadId;
+  if (typeof threadId === "string") {
+    applyHostThreadMetadataInput(threadId, extractHostThreadMetadataInput(request), { clearNativeAuto: true });
+  }
 }
 
 function applyAntigravityDefaults(line: string, parsed: unknown): { line: string; parsed: unknown } {
@@ -343,14 +370,13 @@ function isSandboxEscapeApproval(payload: any, threadId?: string): boolean {
   if (/\b(?:outside\s+(?:of\s+)?sandbox|bypass\s*sandbox|sandbox\s+escape)\b/i.test(reason)) return true;
   if (isSandboxEscapeBadge(payload?.subject?.presentation?.badge)) return true;
   if (payload?.subject?.rawInput?.BypassSandbox === true) return true;
-  if (
-    payload?.subject?.kind === "file_change" &&
-    typeof payload.subject.writeScope === "string" &&
-    threadId &&
-    threadCwds.has(threadId) &&
-    isPathOutsideWorkspace(payload.subject.writeScope, threadCwds.get(threadId)!)
-  ) {
-    return true;
+  if (payload?.subject?.kind === "file_change" && typeof payload.subject.writeScope === "string" && threadId) {
+    const effectiveCwd =
+      threadCwds.get(threadId) ??
+      (!subagentController.getThreadPolicy(threadId) ? getOpeningPendingPolicyRequest(threadId)?.metadata.cwd : undefined);
+    if (effectiveCwd !== undefined && isPathOutsideWorkspace(payload.subject.writeScope, effectiveCwd)) {
+      return true;
+    }
   }
   return false;
 }
@@ -376,7 +402,13 @@ function interceptApprovalMessage(
   reply = replyToAcpBridge,
 ): boolean {
   if (message?.method !== "interaction/request") return false;
-  const decision = subagents.decideApproval(message, isSandboxEscapeApproval);
+  const decision = subagents.decideApproval(
+    message,
+    isSandboxEscapeApproval,
+    subagents === subagentController
+      ? threadId => getOpeningPendingPolicyRequest(threadId)?.initialSubagentPolicy
+      : undefined,
+  );
   switch (decision.kind) {
     case "forward":
       return false;
@@ -436,23 +468,36 @@ export function closeOpenAssistantStream<Delta extends { kind?: string; channel?
 const MAX_OPENING_IDENTITY_THREADS = 512;
 const openingIdentityThreads = new BoundedSet<string>(MAX_OPENING_IDENTITY_THREADS);
 
-const POLICY_COMMIT_METHODS = new Set([
+type PolicyCommitMethod = "thread/start" | "thread/resume" | "thread/fork" | "turn/start";
+const POLICY_COMMIT_METHODS = new Set<PolicyCommitMethod>([
   "thread/start",
   "thread/resume",
   "thread/fork",
   "turn/start",
 ]);
+const OPENING_POLICY_METHODS = new Set<PolicyCommitMethod>([
+  "thread/start",
+  "thread/resume",
+  "thread/fork",
+]);
+function isPolicyCommitMethod(method: string | undefined): method is PolicyCommitMethod {
+  return method !== undefined && POLICY_COMMIT_METHODS.has(method as PolicyCommitMethod);
+}
 const MAX_PENDING_POLICY_COMMITS = 512;
-interface PendingPolicyCommit {
+interface PendingPolicyRequest {
   readonly id: string | number;
-  previousSnapshot: ReturnType<typeof snapshotThreadPolicy>;
+  readonly method: PolicyCommitMethod;
+  readonly threadId: string;
+  readonly subagentInput?: PendingSubagentPolicyInput;
+  readonly initialSubagentPolicy?: ThreadPolicy;
+  readonly metadata: PendingHostMetadataInput;
 }
 interface PendingThreadTeardown {
   readonly method: "thread/stop" | "thread/discard";
   readonly threadId: string;
   readonly request: unknown;
 }
-const pendingPolicyCommitsByThread = new Map<string, PendingPolicyCommit[]>();
+const pendingPolicyRequestsByThread = new Map<string, PendingPolicyRequest[]>();
 const pendingPolicyThreadByRequestId = new BoundedMap<string | number, string>(MAX_PENDING_POLICY_COMMITS);
 const pendingThreadTeardowns = new BoundedMap<string | number, PendingThreadTeardown>(MAX_PENDING_POLICY_COMMITS);
 
@@ -466,31 +511,33 @@ function commitThreadTeardown({ method, threadId, request }: PendingThreadTeardo
   return [JSON.stringify({ jsonrpc: "2.0", method: "thread/delta", params: { threadId, deltas: closeDeltas } })];
 }
 
-function recordPendingPolicyCommit(
-  requestId: string | number,
-  threadId: string,
-  previousSnapshot: ReturnType<typeof snapshotThreadPolicy>,
-): void {
-  const existingThread = pendingPolicyThreadByRequestId.get(requestId);
-  if (existingThread !== undefined) discardPendingPolicyCommit(requestId);
-  if (pendingPolicyThreadByRequestId.size >= MAX_PENDING_POLICY_COMMITS) {
-    const oldestId = pendingPolicyThreadByRequestId.keys().next().value;
-    if (oldestId !== undefined) discardPendingPolicyCommit(oldestId);
-  }
-  let queue = pendingPolicyCommitsByThread.get(threadId);
-  if (!queue) {
-    queue = [];
-    pendingPolicyCommitsByThread.set(threadId, queue);
-  }
-  queue.push({ id: requestId, previousSnapshot });
-  pendingPolicyThreadByRequestId.set(requestId, threadId);
+function getOpeningPendingPolicyRequest(threadId: string): PendingPolicyRequest | undefined {
+  const queue = pendingPolicyRequestsByThread.get(threadId);
+  if (!queue) return undefined;
+  return queue.find(entry => OPENING_POLICY_METHODS.has(entry.method));
 }
 
-/** Commits an accepted policy reply and supersedes any older in-flight entries for the same thread. */
-function commitPendingPolicyCommit(requestId: string | number): void {
+function stagePendingPolicyRequest(entry: PendingPolicyRequest): void {
+  const existingThread = pendingPolicyThreadByRequestId.get(entry.id);
+  if (existingThread !== undefined) discardPendingPolicyRequest(entry.id);
+  if (pendingPolicyThreadByRequestId.size >= MAX_PENDING_POLICY_COMMITS) {
+    const oldestId = pendingPolicyThreadByRequestId.keys().next().value;
+    if (oldestId !== undefined) discardPendingPolicyRequest(oldestId);
+  }
+  let queue = pendingPolicyRequestsByThread.get(entry.threadId);
+  if (!queue) {
+    queue = [];
+    pendingPolicyRequestsByThread.set(entry.threadId, queue);
+  }
+  queue.push(entry);
+  pendingPolicyThreadByRequestId.set(entry.id, entry.threadId);
+}
+
+/** Commits an accepted policy reply on top of accepted state and prunes superseded older entries. */
+function commitPendingPolicyRequest(requestId: string | number): void {
   const threadId = pendingPolicyThreadByRequestId.get(requestId);
   if (threadId === undefined) return;
-  const queue = pendingPolicyCommitsByThread.get(threadId);
+  const queue = pendingPolicyRequestsByThread.get(threadId);
   if (!queue) {
     pendingPolicyThreadByRequestId.delete(requestId);
     return;
@@ -502,46 +549,30 @@ function commitPendingPolicyCommit(requestId: string | number): void {
   }
   const committed = queue.splice(0, index + 1);
   for (const entry of committed) pendingPolicyThreadByRequestId.delete(entry.id);
-  if (queue.length === 0) pendingPolicyCommitsByThread.delete(threadId);
+  if (queue.length === 0) pendingPolicyRequestsByThread.delete(threadId);
+  const accepted = committed[committed.length - 1];
+  if (!accepted) return;
+  if (accepted.subagentInput) subagentController.commitPolicyInput(accepted.subagentInput);
+  applyHostThreadMetadataInput(accepted.threadId, accepted.metadata);
 }
 
-/** Rolls back a rejected policy reply without reverting past any newer accepted commit. */
-function rollbackPendingPolicyCommit(requestId: string | number): void {
+/** Drops a single rejected, throwing, or evicted pending policy entry without touching accepted state. */
+function discardPendingPolicyRequest(requestId: string | number): void {
   const threadId = pendingPolicyThreadByRequestId.get(requestId);
   if (threadId === undefined) return;
   pendingPolicyThreadByRequestId.delete(requestId);
-  const queue = pendingPolicyCommitsByThread.get(threadId);
-  if (!queue) return;
-  const index = queue.findIndex(entry => entry.id === requestId);
-  if (index === -1) return;
-  const [removed] = queue.splice(index, 1);
-  if (removed) {
-    if (index < queue.length) {
-      queue[index]!.previousSnapshot = removed.previousSnapshot;
-    } else {
-      restoreThreadPolicy(removed.previousSnapshot);
-    }
-  }
-  if (queue.length === 0) pendingPolicyCommitsByThread.delete(threadId);
-}
-
-/** Removes a single tracked entry without superseding older entries or restoring policy. */
-function discardPendingPolicyCommit(requestId: string | number): void {
-  const threadId = pendingPolicyThreadByRequestId.get(requestId);
-  if (threadId === undefined) return;
-  pendingPolicyThreadByRequestId.delete(requestId);
-  const queue = pendingPolicyCommitsByThread.get(threadId);
+  const queue = pendingPolicyRequestsByThread.get(threadId);
   if (!queue) return;
   const index = queue.findIndex(entry => entry.id === requestId);
   if (index !== -1) queue.splice(index, 1);
-  if (queue.length === 0) pendingPolicyCommitsByThread.delete(threadId);
+  if (queue.length === 0) pendingPolicyRequestsByThread.delete(threadId);
 }
 
-function clearPendingPolicyCommitsForThread(threadId: string): void {
-  const queue = pendingPolicyCommitsByThread.get(threadId);
+function clearPendingPolicyRequestsForThread(threadId: string): void {
+  const queue = pendingPolicyRequestsByThread.get(threadId);
   if (!queue) return;
   for (const entry of queue) pendingPolicyThreadByRequestId.delete(entry.id);
-  pendingPolicyCommitsByThread.delete(threadId);
+  pendingPolicyRequestsByThread.delete(threadId);
 }
 
 function processBridgeOutputLine(line: string): string[] {
@@ -550,10 +581,12 @@ function processBridgeOutputLine(line: string): string[] {
 
   if (message?.method === "thread/identity" && typeof message.params?.threadId === "string") {
     openingIdentityThreads.add(message.params.threadId);
+    // A new worker just opened; drop stale native Auto capability before its snapshot arrives.
+    nativeAutoOffered.delete(message.params.threadId);
   }
   if (interceptApprovalMessage(message)) return [];
   // Run profileBindings before settling policy commits and sessionInstructions so a reply
-  // rewritten into STATE_ERROR or MISMATCH rolls back policy and preserves releasedThreads.
+  // rewritten into STATE_ERROR or MISMATCH discards pending policy and preserves releasedThreads.
   const profileChanged = getProfileBindings().processStdoutMessage(message);
   let teardownDeltaLines: string[] = [];
   if (
@@ -563,9 +596,9 @@ function processBridgeOutputLine(line: string): string[] {
     ("result" in message || "error" in message)
   ) {
     if (message.error) {
-      rollbackPendingPolicyCommit(message.id);
+      discardPendingPolicyRequest(message.id);
     } else {
-      commitPendingPolicyCommit(message.id);
+      commitPendingPolicyRequest(message.id);
     }
     const pendingTeardown = pendingThreadTeardowns.get(message.id);
     if (pendingTeardown) {
@@ -634,7 +667,7 @@ const hostThreadCollections = [
 ];
 function clearHostThread(threadId: string): void {
   for (const collection of hostThreadCollections) collection.delete(threadId);
-  clearPendingPolicyCommitsForThread(threadId);
+  clearPendingPolicyRequestsForThread(threadId);
 }
 const hostThreadState: ThreadLifecycle = {
   onThreadStop: clearHostThread,
@@ -642,7 +675,7 @@ const hostThreadState: ThreadLifecycle = {
   onSessionEnded: clearHostThread,
   dispose() {
     for (const collection of hostThreadCollections) collection.clear();
-    pendingPolicyCommitsByThread.clear();
+    pendingPolicyRequestsByThread.clear();
     pendingPolicyThreadByRequestId.clear();
     pendingThreadTeardowns.clear();
     unscopedSandboxEscapeIds.clear();
@@ -766,35 +799,6 @@ function handleMaintenanceRequest(maintenanceRequest: NonNullable<ReturnType<typ
   }
 }
 
-function snapshotThreadPolicy(threadId: string) {
-  return {
-    threadId,
-    hadCommandDescriptions: commandDescriptionsThreads.has(threadId),
-    commandDescriptions: commandDescriptionsThreads.get(threadId),
-    hadCwd: threadCwds.has(threadId),
-    cwd: threadCwds.get(threadId),
-    hadNativeAutoOffered: nativeAutoOffered.has(threadId),
-    hadNativeAutoWarned: nativeAutoWarned.has(threadId),
-    subagent: subagentController.snapshotThread(threadId),
-  };
-}
-
-function restoreThreadPolicy(snapshot: ReturnType<typeof snapshotThreadPolicy>): void {
-  const { threadId } = snapshot;
-  if (snapshot.hadCommandDescriptions && snapshot.commandDescriptions !== undefined) {
-    commandDescriptionsThreads.set(threadId, snapshot.commandDescriptions);
-  } else {
-    commandDescriptionsThreads.delete(threadId);
-  }
-  if (snapshot.hadCwd && snapshot.cwd !== undefined) threadCwds.set(threadId, snapshot.cwd);
-  else threadCwds.delete(threadId);
-  if (snapshot.hadNativeAutoOffered) nativeAutoOffered.add(threadId);
-  else nativeAutoOffered.delete(threadId);
-  if (snapshot.hadNativeAutoWarned) nativeAutoWarned.add(threadId);
-  else nativeAutoWarned.delete(threadId);
-  subagentController.restoreThread(snapshot.subagent);
-}
-
 export const experimental_providerBridge = {
   ...experimental_acpProviderBridge,
   start(context?: { dataDir?: string }) {
@@ -860,10 +864,9 @@ export const experimental_providerBridge = {
     const profileError = profile.handleRequest(parsed);
     if (profileError) return writeRequestError(profileError);
 
-    let policySnapshot: ReturnType<typeof snapshotThreadPolicy> | null = null;
-    let recordedPendingPolicy = false;
+    let stagedPendingPolicy = false;
     try {
-      // Phase 2: pure enrichment. Policy maps stay untouched until the request is accepted.
+      // Phase 2: pure enrichment against accepted thread state (never mutating live maps).
       const defaults = applyAntigravityDefaults(line, parsed);
       const preparedSubagent = subagentController.prepareRequest(defaults.line, defaults.parsed);
       if (preparedSubagent.policyError) {
@@ -874,7 +877,7 @@ export const experimental_providerBridge = {
       const maintenanceRequest = parseMaintenanceRequest(enriched);
       if (maintenanceRequest) return handleMaintenanceRequest(maintenanceRequest);
 
-      // Phase 3: stage the launch, then commit policy and forward to the SDK.
+      // Phase 3: stage the launch and pending policy inputs, then forward to the SDK.
       const coordinator = getSessionInstructions();
       resolveAntigravityLaunchSpec(enriched, { hostFile, stateDir: proxyStateDir, hostCacheDir: proxyHostCacheDir });
       const sessionError = coordinator.handleInboundRequest(enriched, proxyStateDir);
@@ -883,22 +886,27 @@ export const experimental_providerBridge = {
         coordinator.rollbackPending(sessionError.id, proxyStateDir);
         return writeRequestError(sessionError);
       }
-      policySnapshot = threadId !== undefined ? snapshotThreadPolicy(threadId) : null;
-      const trackAsyncPolicyRollback =
-        policySnapshot !== null &&
-        hasRequestId &&
-        method !== undefined &&
-        POLICY_COMMIT_METHODS.has(method);
-      preparedSubagent.commit();
-      rememberHostThreadMetadata(defaults.parsed);
-      if (trackAsyncPolicyRollback && threadId !== undefined && policySnapshot !== null) {
-        recordPendingPolicyCommit(id, threadId, policySnapshot);
-        recordedPendingPolicy = true;
+      const metadataInput = extractHostThreadMetadataInput(defaults.parsed);
+      if (threadId !== undefined && isPolicyCommitMethod(method)) {
+        if (hasRequestId) {
+          stagePendingPolicyRequest({
+            id,
+            method,
+            threadId,
+            subagentInput: preparedSubagent.policyInput,
+            initialSubagentPolicy: preparedSubagent.nextPolicy,
+            metadata: metadataInput,
+          });
+          stagedPendingPolicy = true;
+        } else {
+          preparedSubagent.commit();
+          applyHostThreadMetadataInput(threadId, metadataInput, { clearNativeAuto: true });
+        }
       }
       const outboundLine = mapPromptMode(
         enriched === null ? line : JSON.stringify(enriched),
         enriched,
-        threadId !== undefined && nativeAutoOffered.has(threadId),
+        threadId !== undefined && !metadataInput.clearNativeAutoOffered && nativeAutoOffered.has(threadId),
       );
       getAutoCompactionTracker().handleInboundRequest(enriched);
       const closeDeltas = getBackgroundTaskTracker().handleInboundRequest(enriched);
@@ -909,8 +917,7 @@ export const experimental_providerBridge = {
       warnIfNativeAutoUnavailable(enriched);
       experimental_acpProviderBridge.handleLine(outboundLine);
     } catch (error) {
-      if (recordedPendingPolicy && hasRequestId) discardPendingPolicyCommit(id);
-      if (policySnapshot) restoreThreadPolicy(policySnapshot);
+      if (stagedPendingPolicy && hasRequestId) discardPendingPolicyRequest(id);
       if (!hasRequestId) throw error;
       profile.rollbackPending(id);
       sessionInstructions?.rollbackPending(id, proxyStateDir);
