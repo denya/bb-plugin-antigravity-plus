@@ -33,9 +33,12 @@ resumes, forks, changes accounts, or shuts down.
   `scripts/file-read-policy.mjs`).
 - `subagents.ts` owns the unified per-thread approval and subagent policy
   state (`ApprovalMode` discriminated union including `restricted-full` for
-  Full access with `subagentsDisabled`), rejects queued `turn/steer` policy
-  changes so active turns keep their approval rules, and stays free of `fs`,
-  subprocesses, and `as any`.
+  Full access with `subagentsDisabled`, and `wireDowngradedFromFull` so any
+  Full-access request downgraded to `accept-edits` on the wire commits host
+  `auto-all` instead of `ask` when `subagentsEnabled` is true until an
+  accepted un-downgraded `permissionMode: "full"` restores native Full mode),
+  rejects queued `turn/steer` policy changes so active turns keep their
+  approval rules, and stays free of `fs`, subprocesses, and `as any`.
 - `host.ts` rejects empty (0-byte) `localImage` attachments before admission,
   admits the original request, enriches options and instructions strictly
   against accepted thread state (`subagents.ts` and

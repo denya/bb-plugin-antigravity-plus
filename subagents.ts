@@ -46,12 +46,14 @@ export interface ThreadPolicy {
   readonly subagentsEnabled: boolean;
   readonly permissionMode?: string;
   readonly permissionEscalation?: string | null;
+  readonly wireDowngradedFromFull?: boolean;
 }
 
 export interface PendingSubagentPolicyInput {
   readonly method: "thread/start" | "thread/resume" | "thread/fork" | "turn/start";
   readonly threadId: string;
   readonly requestOptions: Record<string, unknown> | undefined;
+  readonly wireDowngradedFromFull: boolean;
 }
 
 export type ApprovalDecision =
@@ -108,9 +110,11 @@ function resolveApprovalMode(
   providerOptions: Record<string, unknown> | undefined,
   subagentsEnabled: boolean,
   previousMode?: ApprovalMode,
+  wireDowngradedFromFull = false,
 ): ApprovalMode {
   if (permissionMode === "full") {
-    return subagentsEnabled ? { kind: "ask" } : { kind: "restricted-full" };
+    if (!subagentsEnabled) return { kind: "restricted-full" };
+    return wireDowngradedFromFull ? { kind: "auto-all" } : { kind: "ask" };
   }
   if (permissionMode === "auto") {
     return { kind: "ask" };
@@ -140,6 +144,7 @@ function resolveNextPolicy(
   requestOptions: Record<string, unknown> | undefined,
   previousPolicy: ThreadPolicy | undefined,
   wasReleasedDisabled: boolean,
+  wireDowngradedOnThisRequest = false,
 ): ThreadPolicy {
   const providerOptions = isRecord(requestOptions?.providerOptions) ? requestOptions.providerOptions : undefined;
   const preservePrevious = method === "turn/start" || method === "turn/steer" || method === "thread/fork";
@@ -159,6 +164,15 @@ function resolveNextPolicy(
   const permissionEscalation = rawEscalation !== undefined
     ? rawEscalation
     : (preservePrevious ? previousPolicy?.permissionEscalation : undefined);
+  const effectiveWireDowngradedFromFull =
+    permissionMode !== "full"
+      ? false
+      : wireDowngradedOnThisRequest
+        ? true
+        : (preservePrevious && rawPermissionMode === undefined && previousPolicy?.permissionMode === "full") ||
+            (method === "turn/steer" && previousPolicy?.permissionMode === "full")
+          ? previousPolicy.wireDowngradedFromFull === true
+          : false;
   const approvalMode = resolveApprovalMode(
     rawPermissionMode,
     permissionMode,
@@ -166,12 +180,14 @@ function resolveNextPolicy(
     providerOptions,
     subagentsEnabled,
     preservePrevious ? previousPolicy?.approvalMode : undefined,
+    effectiveWireDowngradedFromFull,
   );
   return {
     approvalMode,
     subagentsEnabled,
     ...(permissionMode !== undefined ? { permissionMode } : {}),
     ...(permissionEscalation !== undefined ? { permissionEscalation } : {}),
+    ...(effectiveWireDowngradedFromFull ? { wireDowngradedFromFull: true } : {}),
   };
 }
 
@@ -265,19 +281,27 @@ function transformOutboundRequest(
   request: Record<string, unknown>,
   params: Record<string, unknown>,
   policy: ThreadPolicy,
-): { line: string; parsed: Record<string, unknown> } {
-  if (policy.subagentsEnabled) return { line, parsed: request };
+): { line: string; parsed: Record<string, unknown>; wireDowngradedFromFull: boolean } {
+  const downgradeWireFromFull =
+    policy.approvalMode.kind === "restricted-full" ||
+    (request.method === "turn/steer" && policy.wireDowngradedFromFull === true);
+  if (policy.subagentsEnabled && !downgradeWireFromFull) {
+    return { line, parsed: request, wireDowngradedFromFull: false };
+  }
   const originalOptions = isRecord(params.options) ? params.options : {};
-  const instructions = mergeSubagentInstructions(
-    typeof originalOptions.instructions === "string" ? originalOptions.instructions : undefined,
-    false,
-  );
   const nextOptions: Record<string, unknown> = {
     ...originalOptions,
-    instructions,
+    ...(!policy.subagentsEnabled
+      ? {
+          instructions: mergeSubagentInstructions(
+            typeof originalOptions.instructions === "string" ? originalOptions.instructions : undefined,
+            false,
+          ),
+        }
+      : {}),
     // The shared ACP bridge resolves permissionMode "full" before emitting interaction/request.
     // Downgrade the bridge policy while the host keeps Full intent for non-subagent tools.
-    ...(policy.approvalMode.kind === "restricted-full"
+    ...(downgradeWireFromFull
       ? {
           permissionMode: "accept-edits",
           permissionScope: "workspace",
@@ -287,7 +311,7 @@ function transformOutboundRequest(
       : {}),
   };
   const transformed: Record<string, unknown> = { ...request, params: { ...params, options: nextOptions } };
-  return { line: JSON.stringify(transformed), parsed: transformed };
+  return { line: JSON.stringify(transformed), parsed: transformed, wireDowngradedFromFull: downgradeWireFromFull };
 }
 
 export function createSubagentController(options: { replyToBridge?: (line: string) => void } = {}) {
@@ -322,6 +346,7 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
       input.requestOptions,
       policies.get(input.threadId),
       releasedDisabledThreads.has(input.threadId),
+      input.wireDowngradedFromFull,
     );
     releasedDisabledThreads.delete(input.threadId);
     policies.set(input.threadId, nextPolicy);
@@ -413,14 +438,6 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
       };
     }
 
-    const policyInput: PendingSubagentPolicyInput = {
-      method: method as PendingSubagentPolicyInput["method"],
-      threadId,
-      requestOptions,
-    };
-    const commit = () => {
-      commitPolicyInput(policyInput);
-    };
     const providerOptions = isRecord(requestOptions?.providerOptions) ? requestOptions.providerOptions : undefined;
     const hasExplicitSubagentsSetting =
       typeof providerOptions?.providerSubagentsEnabled === "boolean" ||
@@ -428,7 +445,7 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
     // When an overlapping pending request tightens subagentsDisabled on the same thread, fail
     // closed on a partial turn/start or thread/fork outbound transform so the worker cannot run
     // unrestricted Full access if that pending request succeeds first. Accepted state still commits
-    // strictly from accepted policy + this request's own inputs.
+    // strictly from accepted policy + this request's own inputs + whether the wire was downgraded.
     const outboundPolicy: ThreadPolicy =
       !hasExplicitSubagentsSetting &&
       nextPolicy.subagentsEnabled &&
@@ -441,11 +458,23 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
           }
         : nextPolicy;
     const outbound = transformOutboundRequest(line, request, params, outboundPolicy);
+    const policyInput: PendingSubagentPolicyInput = {
+      method: method as PendingSubagentPolicyInput["method"],
+      threadId,
+      requestOptions,
+      wireDowngradedFromFull: outbound.wireDowngradedFromFull,
+    };
+    const effectiveInitialPolicy = outbound.wireDowngradedFromFull
+      ? resolveNextPolicy(method, requestOptions, previousPolicy, releasedDisabledThreads.has(threadId), true)
+      : nextPolicy;
+    const commit = () => {
+      commitPolicyInput(policyInput);
+    };
     return {
       line: outbound.line,
       parsed: outbound.parsed,
       providerSubagentsEnabled: outboundPolicy.subagentsEnabled,
-      nextPolicy,
+      nextPolicy: effectiveInitialPolicy,
       policyInput,
       commit,
     };

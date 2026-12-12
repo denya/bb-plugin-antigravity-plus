@@ -1408,10 +1408,11 @@ for (const variant of [
   }
 }
 
-// Partial turn/start overlapping escalated R1 on Full + subagentsDisabled must preserve restricted-full workspace downgrade.
-{
-  const threadId = 'thr-partial-full';
-  const sessionId = 'sess-partial-full';
+// Relaxing overlap: P0 is Full + subagentsDisabled, pending R1 sets subagentsDisabled=false, partial R2 is downgraded on the wire against P0.
+// When R1 fails, R2 stays restricted-full; when R1 succeeds before R2, R2 was still downgraded on the wire so host MUST enforce auto-all (not ask) until an explicit un-downgraded Full request commits.
+for (const r1Ok of [false, true]) {
+  const threadId = 'thr-partial-full-' + (r1Ok ? 'relax-ok' : 'relax-fail');
+  const sessionId = 'sess-partial-full-' + (r1Ok ? 'relax-ok' : 'relax-fail');
   const startId = reqId();
   const fullDisabled = {
     permissionMode: 'full',
@@ -1445,15 +1446,68 @@ for (const variant of [
     params: { threadId, providerThreadId: sessionId, clientRequestId: 'creq_23456789cf', input: [{ type: 'text', text: 'partial-full' }], options: { providerOptions: {} } },
   }));
   assert.equal(sdkReceived[sdkBeforeR2]?.params?.options?.permissionMode, 'accept-edits', 'partial R2 must keep restricted-full downgrade from accepted P0');
-  settle(r1Id, false, sessionId);
+  settle(r1Id, r1Ok, sessionId);
   settle(r2Id, true, sessionId);
-  assert.deepEqual(await measurePolicy(threadId), ['allow', 'allow', 'allow', 'deny'], 'rejected R1 must not drop restricted-full enforcement on accepted partial R2');
+  assert.deepEqual(
+    await measurePolicy(threadId),
+    r1Ok ? ['allow', 'allow', 'allow', 'allow'] : ['allow', 'allow', 'allow', 'deny'],
+    'relaxing overlap (r1Ok=' + r1Ok + '): wire-downgraded Full R2 must auto-approve on host without stalling on user prompts',
+  );
+  if (r1Ok) {
+    // Matching Full-access turn/steer must succeed against the wire-downgraded Full+enabled policy, while flipping subagentsDisabled=true must fail.
+    const matchSteerId = reqId();
+    const sdkBeforeSteer = sdkReceived.length;
+    bridge.handleLine(JSON.stringify({
+      jsonrpc: '2.0', id: matchSteerId, method: 'turn/steer',
+      params: {
+        threadId, providerThreadId: sessionId, expectedTurnId: 'turn-1', clientRequestId: 'creq_23456789c2', input: [{ type: 'text', text: 'steer-ok' }],
+        options: { ...fullDisabled, providerOptions: { ...fullDisabled.providerOptions, subagentsDisabled: false } },
+      },
+    }));
+    assert.equal(sdkReceived.length, sdkBeforeSteer + 1, 'matching Full turn/steer must forward on wire-downgraded Full+enabled turn');
+    assert.equal(sdkReceived[sdkBeforeSteer]?.params?.options?.permissionMode, 'accept-edits', 'turn/steer on wire-downgraded Full turn must stay downgraded on wire');
+    const flipSteerId = reqId();
+    const emittedBeforeFlip = emitted.length;
+    bridge.handleLine(JSON.stringify({
+      jsonrpc: '2.0', id: flipSteerId, method: 'turn/steer',
+      params: { threadId, providerThreadId: sessionId, expectedTurnId: 'turn-1', clientRequestId: 'creq_23456789c3', input: [{ type: 'text', text: 'steer-flip' }], options: fullDisabled },
+    }));
+    assert.ok(emitted.slice(emittedBeforeFlip).some(m => m.id === flipSteerId && m.error), 'turn/steer flipping subagentsDisabled=true must still be rejected');
+
+    // Subsequent partial R3 omitting permissionMode must preserve host auto-all because SDK is still in downgraded workspace review.
+    const r3Id = reqId();
+    bridge.handleLine(JSON.stringify({
+      jsonrpc: '2.0', id: r3Id, method: 'turn/start',
+      params: { threadId, providerThreadId: sessionId, clientRequestId: 'creq_23456789c4', input: [{ type: 'text', text: 'partial-r3' }], options: { providerOptions: {} } },
+    }));
+    settle(r3Id, true, sessionId);
+    assert.deepEqual(await measurePolicy(threadId), ['allow', 'allow', 'allow', 'allow'], 'partial R3 omitting permissionMode must keep host auto-all');
+
+    // Explicit un-downgraded Full R4 transmits permissionMode=full on the wire and clears wireDowngradedFromFull.
+    const r4Id = reqId();
+    const sdkBeforeR4 = sdkReceived.length;
+    bridge.handleLine(JSON.stringify({
+      jsonrpc: '2.0', id: r4Id, method: 'turn/start',
+      params: {
+        threadId, providerThreadId: sessionId, clientRequestId: 'creq_23456789c5', input: [{ type: 'text', text: 'explicit-full-r4' }],
+        options: { ...fullDisabled, providerOptions: { ...fullDisabled.providerOptions, subagentsDisabled: false } },
+      },
+    }));
+    assert.equal(sdkReceived[sdkBeforeR4]?.params?.options?.permissionMode, 'full', 'un-downgraded R4 must transmit permissionMode=full');
+    settle(r4Id, true, sessionId);
+    assert.deepEqual(await measurePolicy(threadId), ['prompt', 'prompt', 'prompt', 'prompt'], 'accepted un-downgraded Full R4 restores native SDK Full mode');
+  }
 }
 
-// Reverse direction: P0 is Full + subagentsEnabled, R1 tightens subagentsDisabled=true in flight, partial R2 carrying permissionMode=full must fail closed outbound without leaking if R1 fails.
-for (const r1Ok of [true, false]) {
-  const threadId = 'thr-partial-tighten-' + (r1Ok ? 'ok' : 'fail');
-  const sessionId = 'sess-partial-tighten-' + (r1Ok ? 'ok' : 'fail');
+// Tightening overlap: P0 is Full + subagentsEnabled, R1 tightens subagentsDisabled=true in flight, partial R2 carrying permissionMode=full is downgraded on the wire.
+// When R1 succeeds, accepted state is restricted-full; when R1 fails (or R2 commits first), host MUST commit auto-all so wire-downgraded Full R2 does not stall on user prompts.
+for (const scenario of [
+  { name: 'r1-ok-first', order: [1, 2], r1Ok: true },
+  { name: 'r1-fail-first', order: [1, 2], r1Ok: false },
+  { name: 'r2-ok-before-r1-fail', order: [2, 1], r1Ok: false },
+]) {
+  const threadId = 'thr-partial-tighten-' + scenario.name;
+  const sessionId = 'sess-partial-tighten-' + scenario.name;
   const startId = reqId();
   const fullEnabled = {
     permissionMode: 'full',
@@ -1492,13 +1546,28 @@ for (const r1Ok of [true, false]) {
   assert.equal(sdkReceived[sdkBeforeR2]?.params?.options?.permissionMode, 'accept-edits', 'partial R2 overlapping tightening R1 must fail closed and downgrade Full access');
   assert.match(sdkReceived[sdkBeforeR2]?.params?.options?.instructions ?? '', /bb thread spawn/, 'partial R2 overlapping tightening R1 must include delegation instructions');
 
-  settle(r1Id, r1Ok, sessionId);
-  settle(r2Id, true, sessionId);
+  const ids = { 1: r1Id, 2: r2Id };
+  const outcomes = { 1: scenario.r1Ok, 2: true };
+  for (const k of scenario.order) settle(ids[k], outcomes[k], sessionId);
   assert.deepEqual(
     await measurePolicy(threadId),
-    r1Ok ? ['allow', 'allow', 'allow', 'deny'] : ['prompt', 'prompt', 'prompt', 'prompt'],
-    'after tightening R1 (' + r1Ok + ') and partial R2 ok, accepted state must match whether R1 was accepted',
+    scenario.r1Ok ? ['allow', 'allow', 'allow', 'deny'] : ['allow', 'allow', 'allow', 'allow'],
+    scenario.name + ': wire-downgraded Full R2 must enforce restricted-full when R1 accepted or auto-all when R1 rejected',
   );
+  if (!scenario.r1Ok) {
+    const r3Id = reqId();
+    const sdkBeforeR3 = sdkReceived.length;
+    bridge.handleLine(JSON.stringify({
+      jsonrpc: '2.0', id: r3Id, method: 'turn/start',
+      params: {
+        threadId, providerThreadId: sessionId, clientRequestId: 'creq_23456789ec', input: [{ type: 'text', text: 'restore-native-full' }],
+        options: fullEnabled,
+      },
+    }));
+    assert.equal(sdkReceived[sdkBeforeR3]?.params?.options?.permissionMode, 'full', scenario.name + ': explicit Full R3 restores wire permissionMode=full');
+    settle(r3Id, true, sessionId);
+    assert.deepEqual(await measurePolicy(threadId), ['prompt', 'prompt', 'prompt', 'prompt'], scenario.name + ': accepted un-downgraded Full R3 clears wireDowngradedFromFull');
+  }
 }
 
 // Stopped subagentsDisabled thread: rejected stray turn/start must NOT wipe releasedDisabledThreads before concurrent omitted-option thread/resume.
@@ -1680,5 +1749,76 @@ test('real bridge isolates active-turn approvals, turn/steer, and subsequent par
     await waitFor(m => messages.indexOf(m) >= beforeDesc && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
     const close = messages.slice(beforeDesc).flatMap(m => m.params?.deltas ?? []).find(d => d.kind === 'item.close' && d.item?.type === 'command');
     assert.equal(close?.presentation?.title, 'Read upstream PR #31', 'partial turn must preserve accepted commandDescriptionsEnabled=true');
+  });
+});
+
+test('real bridge keeps Full access auto-approving sandbox escapes and subagents when overlapping a rejected tightening turn', posix, async t => {
+  const { root, env } = setupFakeAgy(t, fakeAcp);
+  await withHost({ ...env, FAKE_ACP_CONFIG_OPTIONS: '1' }, async ({ call, waitFor, messages }) => {
+    const base = sessionParams(root, 'real-full-overlap');
+    const fullEnabledOptions = {
+      ...base.options,
+      permissionMode: 'full',
+      permissionScope: 'full',
+      approvalReviewer: null,
+      permissionEscalation: null,
+      model: 'default-model',
+      providerOptions: {
+        ...base.options.providerOptions,
+        autoApprove: false,
+        subagentsDisabled: false,
+      },
+    };
+    const started = await call('thread/start', { ...base, options: fullEnabledOptions });
+    const providerThreadId = started.result?.providerThreadId;
+    assert.ok(providerThreadId, JSON.stringify(started));
+
+    for (const [label, promptText, reqSuffix] of [
+      ['sandbox-escape', 'sandbox-escape-test', 'a'],
+      ['subagent', 'subagent-test', 'b'],
+    ]) {
+      const from = messages.length;
+      // R1 tightens subagentsDisabled=true and awaits a session/set_config_option(model) call that fake-acp rejects after 40ms.
+      const tighteningPromise = call('turn/start', {
+        ...base,
+        providerThreadId,
+        clientRequestId: `creq_23456789f${reqSuffix}`,
+        input: [{ type: 'text', text: 'tightening-rejected' }],
+        options: {
+          ...fullEnabledOptions,
+          model: 'reject-model',
+          providerOptions: { ...fullEnabledOptions.providerOptions, subagentsDisabled: true },
+        },
+      });
+      // R2 arrives immediately while R1 is pending, omits subagentsDisabled, and gets downgraded to accept-edits on the wire.
+      const partialFullPromise = call('turn/start', {
+        ...base,
+        providerThreadId,
+        clientRequestId: `creq_23456789g${reqSuffix}`,
+        input: [{ type: 'text', text: promptText }],
+        options: {
+          permissionMode: 'full',
+          permissionScope: 'full',
+          approvalReviewer: null,
+          permissionEscalation: null,
+          model: 'default-model',
+          providerOptions: { acpLaunchSpec: base.options.providerOptions.acpLaunchSpec },
+        },
+      });
+
+      const [tighteningReply, partialFullReply] = await Promise.all([tighteningPromise, partialFullPromise]);
+      assert.ok(tighteningReply.error, `${label}: tightening R1 must fail: ${JSON.stringify(tighteningReply)}`);
+      assert.ok(partialFullReply.result, `${label}: partial Full R2 must succeed: ${JSON.stringify(partialFullReply)}`);
+
+      const turnEvent = await waitFor(m => messages.indexOf(m) >= from && (m.method === 'interaction/request' || m.params?.deltas?.some(d => d.kind === 'item.textDelta')));
+      assert.notEqual(turnEvent.method, 'interaction/request', `${label}: accepted wire-downgraded Full turn must auto-approve instead of emitting interaction/request to BB`);
+      assert.match(JSON.stringify(turnEvent), /\\"optionId\\":\\"yes\\"/, `${label}: wire-downgraded Full R2 must auto-approve without hanging`);
+      await waitFor(m => messages.indexOf(m) >= from && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+      assert.equal(
+        messages.slice(from).some(m => m.method === 'interaction/request'),
+        false,
+        `${label}: accepted wire-downgraded Full turn must never emit interaction/request to BB`,
+      );
+    }
   });
 });

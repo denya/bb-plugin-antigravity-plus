@@ -6,7 +6,37 @@ const sessionId = process.env.FAKE_ACP_SESSION_ID || 'fake-session';
 createInterface({ input: process.stdin }).on('line', line => {
   const m = JSON.parse(line);
   if (m.method === 'initialize') reply(m.id, { protocolVersion: 1, agentCapabilities: { loadSession: true }, agentInfo: { name: 'fake', version: '1' } });
-  if (m.method === 'session/new') reply(m.id, { sessionId });
+  if (m.method === 'session/new') {
+    if (process.env.FAKE_ACP_CONFIG_OPTIONS === '1') {
+      reply(m.id, {
+        sessionId,
+        configOptions: [{
+          id: 'model',
+          category: 'model',
+          name: 'Model',
+          type: 'select',
+          currentValue: 'default-model',
+          options: [
+            { value: 'default-model', name: 'Default' },
+            { value: 'reject-model', name: 'Reject' },
+          ],
+        }],
+      });
+    } else {
+      reply(m.id, { sessionId });
+    }
+  }
+  if (m.method === 'session/set_config_option') {
+    const configId = m.params?.configId;
+    const value = m.params?.value;
+    if (value === 'reject-model') {
+      setTimeout(() => {
+        send({ jsonrpc: '2.0', id: m.id, error: { code: -32000, message: `Rejected config option ${configId}=${value}` } });
+      }, 40);
+    } else {
+      reply(m.id, {});
+    }
+  }
   if (['session/load', 'session/resume', 'session/close'].includes(m.method)) reply(m.id, {});
   if (m.method === 'session/prompt') {
     promptId = m.id;
