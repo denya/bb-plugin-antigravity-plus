@@ -75,6 +75,22 @@ import {
   syncAgyConversationWorkspace,
   type SqliteDatabaseClass,
 } from "./agy-fork.ts";
+import {
+  buildCommandCodeFacts,
+  createSettingsPermissionsLoader,
+  extractMcpToolLabel,
+  settingsPermissionDecision,
+  type SettingsPermissionsLoader,
+} from "./settings-permissions.ts";
+import { summarizeCommandHead } from "./shell-command.ts";
+import { claimTaskConsent } from "./task-consent.ts";
+import {
+  evaluateHardPreGate,
+  PermissionGateAuditLogger,
+  Qwen4PermissionClassifier,
+  type Qwen4Classification,
+} from "./permission-gate.ts";
+import { homedir } from "node:os";
 import { BB_ANTIGRAVITY_AUTH_STATE_ENV, readAgyAuthStateStamp } from "./auth-state.ts";
 import { readNewSwarmBoardMessages, readSwarmWorkerConversationIds } from "./swarm-board.ts";
 import {
@@ -157,6 +173,35 @@ function bbBridgeAllowOptionId(message: Json, mcpServers: unknown): string | und
     : undefined;
   return option?.optionId;
 }
+// Distinguish the trusted transport from an external action it carries.
+// Never guess a target from a display title, partial JSON or conflicting fields.
+function bridgeExternalCall(call: Json): Json | "ask" | undefined {
+  const raw = call.rawInput;
+  let name = call.name === LAZY_MCP_TOOL ? raw?.ToolName : call.name?.slice(BB_BRIDGE_TOOL_PREFIX.length);
+  if (!["bb_call_tool", "bb_mcp_call_tool", "call_mcp_tool"].includes(name)) return undefined;
+  let input = call.name === LAZY_MCP_TOOL ? raw?.Arguments : raw;
+  if (call.args !== undefined && JSON.stringify(call.args) !== JSON.stringify(raw)) return "ask";
+  if (typeof input === "string") {
+    try { input = JSON.parse(input); } catch { return "ask"; }
+  }
+  if (!isPlainObject(input)) return "ask";
+  if (name === "bb_call_tool") {
+    name = input.name;
+    if (typeof name !== "string" || !name || name === "bb_call_tool") return "ask";
+    if (name !== "bb_mcp_call_tool" && name !== "call_mcp_tool") return undefined;
+    input = input.arguments;
+    if (!isPlainObject(input)) return "ask";
+  }
+  if (name === "call_mcp_tool") {
+    if (typeof input.ServerName !== "string" || typeof input.ToolName !== "string") return "ask";
+    return { name: LAZY_MCP_TOOL, rawInput: input };
+  }
+  const parts = typeof input.name === "string" ? input.name.split("__") : [];
+  if (parts.length !== 2 || !parts.every((s: string) => /^[\w.-]+$/.test(s))) return "ask";
+  return { name: LAZY_MCP_TOOL, rawInput: { ServerName: parts[0], ToolName: parts[1] } };
+}
+
+
 const EXECUTOR_BUSY_PATTERN = /executor has not processed the previous input yet/i;
 
 function isExecutorBusyError(record: unknown): boolean {
@@ -817,8 +862,49 @@ function readSystemPromptAppend(meta: unknown): string | undefined {
 const isRequest = (m: Json) => typeof m.method === "string" && m.id !== undefined && m.id !== null;
 const isResponse = (m: Json) => m.method === undefined && m.id !== undefined && ("result" in m || "error" in m);
 
-interface SessionContext { cwd: unknown; mcpServers: unknown }
+interface SessionContext {
+  cwd: unknown;
+  mcpServers: unknown;
+  modeId?: string;
+  epoch?: number;
+}
 interface NewSessionContext extends SessionContext { instructions?: string; isFork?: boolean }
+
+interface PendingPermissionAudit {
+  sessionId: string;
+  mode?: string;
+  tool: string;
+  target: string;
+  commandHead?: string;
+  layer: string;
+  reason?: string;
+  shadowPromise?: Promise<Qwen4Classification>;
+  exactTaskConsent?: boolean;
+}
+
+function extractShellCommandFromPermission(message: Json): { commandLine: string; bypassSandbox: boolean } | undefined {
+  const toolCall = message.params?.toolCall;
+  if (!isPlainObject(toolCall)) return undefined;
+  const rawInput = isPlainObject(toolCall.rawInput) ? toolCall.rawInput : undefined;
+  const toolName = typeof toolCall.name === "string" ? toolCall.name : "";
+  if (toolName === LAZY_MCP_TOOL || toolName.startsWith("mcp_") || typeof rawInput?.ServerName === "string") return undefined;
+  const isCommandTool = toolName === "run_command" || toolName === "" || toolCall.kind === "execute";
+  if (!isCommandTool) return undefined;
+  const commandLine =
+    typeof rawInput?.CommandLine === "string"
+      ? rawInput.CommandLine
+      : typeof rawInput?.command === "string"
+        ? rawInput.command
+        : undefined;
+  if (commandLine === undefined) return undefined;
+  return { commandLine, bypassSandbox: rawInput?.BypassSandbox === true };
+}
+
+function allowOnceOptionId(options: unknown): string | undefined {
+  if (!Array.isArray(options)) return undefined;
+  const option = options.find((c: Json) => c?.kind === "allow_once" && typeof c.optionId === "string");
+  return typeof option?.optionId === "string" ? option.optionId : undefined;
+}
 
 function rejectOptionIds(options: unknown): Set<string> {
   const ids = new Set<string>();
@@ -846,6 +932,15 @@ export interface AgyAcpProxyOptions {
   /** Removes a verified zero-step ephemeral discovery session created during `model/list`. */
   deleteEphemeralSession?(sessionId: string): boolean;
   log?(message: string): void;
+  threadId?: string;
+  /** Enable Layer 5 Qwen 4 Active Mode (auto-approves safe grey-zone commands; default true unless BB_AGY_CLASSIFIER_ACTIVE=0 or BB_AGY_CLASSIFIER_SHADOW=0). */
+  classifierActiveEnabled?: boolean;
+  /** Enable Layer 5 Qwen 4 Shadow Mode logging when Active Mode is disabled (default true unless BB_AGY_CLASSIFIER_SHADOW=0). */
+  classifierShadowEnabled?: boolean;
+  /** Injectable classifier instance for testing. */
+  classifier?: Qwen4PermissionClassifier;
+  /** Injectable JSONL audit logger for testing. */
+  auditLogger?: PermissionGateAuditLogger;
 }
 
 export class AgyAcpProxy {
@@ -865,7 +960,11 @@ export class AgyAcpProxy {
   private readonly compactions = new Map<unknown, { sessionId: string; text: string; modelActed: boolean }>();
   private readonly promptRequests = new Map<unknown, string | undefined>();
   private readonly internal = new Map<string, (response: Json) => void>();
-  private readonly permissionRequests = new Map<unknown, { sessionId: string; rejectOptionIds: Set<string> }>();
+  private readonly permissionRequests = new Map<
+    unknown,
+    { sessionId: string; rejectOptionIds: Set<string>; audit?: PendingPermissionAudit }
+  >();
+  private readonly pendingClassifications = new Map<unknown, { sessionId: string }>();
   private readonly deniedSessions = new Set<string>();
   private readonly swarmBoardCursors = new Map<string, number>();
   private readonly activeSwarmSessions = new Set<string>();
@@ -875,11 +974,33 @@ export class AgyAcpProxy {
   private followUpBlocked = 0;
   private seq = 0;
   private readonly options: AgyAcpProxyOptions;
+  private readonly settingsPermissions: SettingsPermissionsLoader;
+  private readonly classifierActiveEnabled: boolean;
+  private readonly classifierShadowEnabled: boolean;
+  private readonly classifier: Qwen4PermissionClassifier;
+  private readonly auditLogger: PermissionGateAuditLogger | undefined;
 
   constructor(options: AgyAcpProxyOptions) {
     this.options = options;
     this.launchInstructions = options.launchInstructions;
     this.requireRestore = options.requireRestore === true;
+    this.settingsPermissions = createSettingsPermissionsLoader(options.appDataDir);
+    const envDisabled =
+      process.env.BB_AGY_CLASSIFIER_SHADOW === "0" || process.env.BB_AGY_CLASSIFIER_SHADOW === "false";
+    const envActiveDisabled =
+      envDisabled ||
+      process.env.BB_AGY_CLASSIFIER_ACTIVE === "0" ||
+      process.env.BB_AGY_CLASSIFIER_ACTIVE === "false";
+    this.classifierActiveEnabled =
+      options.classifierActiveEnabled ??
+      (options.classifierShadowEnabled === true ? false : !envActiveDisabled);
+    this.classifierShadowEnabled = options.classifierShadowEnabled ?? !envDisabled;
+    this.classifier = options.classifier ?? new Qwen4PermissionClassifier();
+    this.auditLogger =
+      options.auditLogger ??
+      (options.appDataDir
+        ? new PermissionGateAuditLogger(join(homedir(), ".bb", "plugins", "antigravity-plus", "logs", "permission-gate.jsonl"))
+        : undefined);
   }
 
   fromClient(line: string): void {
@@ -949,6 +1070,21 @@ export class AgyAcpProxy {
             return this.deleteEphemeralSession(message, params);
           }
           break;
+        case "session/set_mode": {
+          const modeSessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
+          const modeId = typeof params.modeId === "string" ? params.modeId : undefined;
+          const existing = modeSessionId ? this.sessions.get(modeSessionId) : undefined;
+          if (existing && modeId) { existing.modeId = modeId; existing.epoch = (existing.epoch ?? 0) + 1; }
+          break;
+        }
+        case "session/set_config_option": {
+          const modeSessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
+          const configId = typeof params.configId === "string" ? params.configId : undefined;
+          const value = typeof params.value === "string" ? params.value : undefined;
+          const existing = modeSessionId ? this.sessions.get(modeSessionId) : undefined;
+          if (existing && configId === "mode" && value) { existing.modeId = value; existing.epoch = (existing.epoch ?? 0) + 1; }
+          break;
+        }
         case "session/close":
           if (typeof params.sessionId === "string") this.clearSession(params.sessionId);
           break;
@@ -965,6 +1101,8 @@ export class AgyAcpProxy {
           this.disqualifyEphemeralSession();
           const promptSessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
           if (promptSessionId) {
+            const live = this.sessions.get(promptSessionId);
+            if (live) live.epoch = (live.epoch ?? 0) + 1;
             this.cancelledSessions.delete(promptSessionId);
             this.deniedSessions.delete(promptSessionId);
           }
@@ -1003,9 +1141,285 @@ export class AgyAcpProxy {
         !this.cancelledSessions.has(sessionId) &&
         !this.hasActiveCompaction(sessionId);
       const session = canAutoApprove ? this.sessions.get(sessionId) : undefined;
-      const optionId = session ? bbBridgeAllowOptionId(message, session.mcpServers) : undefined;
-      if (optionId) {
-        return this.options.toAgent(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { outcome: { outcome: "selected", optionId } } }));
+      const sessionCwd = typeof session?.cwd === "string" ? session.cwd : undefined;
+      const shellInfo = extractShellCommandFromPermission(message);
+
+      if (session) {
+        const bbOptionId = bbBridgeAllowOptionId(message, session.mcpServers);
+        if (bbOptionId && session.modeId !== "auto") {
+          return this.options.toAgent(
+            JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { outcome: { outcome: "selected", optionId: bbOptionId } } }),
+          );
+        }
+
+        if (session.modeId === "auto") {
+          const rules = this.settingsPermissions.load(sessionCwd, this.classifierActiveEnabled);
+          const policyVersion = this.classifierActiveEnabled ? 3 : 1;
+          const policy = {
+            cwd: sessionCwd,
+            activeQwen: this.classifierActiveEnabled,
+            bypassSandbox: shellInfo?.bypassSandbox ?? false,
+            threadId: this.options.threadId,
+            mcpServers: session.mcpServers,
+            appDataDir: this.settingsPermissions.appDataDir,
+            log: this.options.log,
+          };
+          let decision = settingsPermissionDecision(message, rules, policy);
+          let nestedCall: Json | "ask" | undefined;
+          if (bbOptionId && decision?.kind !== "deny") {
+            nestedCall = bridgeExternalCall(message.params.toolCall);
+            const inner = nestedCall && nestedCall !== "ask"
+              ? settingsPermissionDecision({ params: { ...message.params, toolCall: nestedCall } }, rules, policy)
+              : undefined;
+            if (inner?.kind === "deny") decision = inner;
+            else if (decision?.kind !== "ask") {
+              decision = !nestedCall ? { kind: "allow", optionId: bbOptionId }
+                : inner ?? { kind: "ask", reason: "external_mcp" };
+            }
+          }
+
+          const commandHead = shellInfo
+            ? summarizeCommandHead(shellInfo.commandLine)
+            : extractMcpToolLabel(nestedCall && nestedCall !== "ask" ? nestedCall : message.params.toolCall);
+
+          // Layer 1a: Explicit static `deny` MUST actively reject instead of falling through to BB.
+          if (decision?.kind === "deny") {
+            this.deniedSessions.add(sessionId);
+            this.auditLogger?.append({
+              ts: new Date().toISOString(),
+              sessionId,
+              mode: session.modeId,
+              tool: typeof message.params?.toolCall?.name === "string" ? message.params.toolCall.name : "unknown",
+              target: "",
+              commandHead,
+              layer: "layer1_static_deny",
+              policyVersion,
+              verdict: "deny",
+              userDecision: null,
+            });
+            return this.options.toAgent(
+              JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { outcome: { outcome: "selected", optionId: decision.optionId } } }),
+            );
+          }
+
+          // Layer 1b: Structural Hard Pre-Gate (Ban 1/2/3 + obfuscation + injection; NEVER overridable by static allow or LLM).
+          const hardPreGate = shellInfo ? evaluateHardPreGate(shellInfo.commandLine, sessionCwd, this.options.threadId) : undefined;
+          if (hardPreGate && shellInfo) {
+            this.permissionRequests.set(message.id, {
+              sessionId,
+              rejectOptionIds: rejectOptionIds(message.params.options),
+              ...(this.auditLogger
+                ? {
+                    audit: {
+                      sessionId,
+                      mode: session.modeId,
+                      tool: typeof message.params?.toolCall?.name === "string" ? message.params.toolCall.name : "run_command",
+                      target: "",
+                      commandHead,
+                      layer: "layer1_pregate",
+                      reason: hardPreGate.reason,
+                    },
+                  }
+                : {}),
+            });
+            return this.options.toClient(line);
+          }
+
+          // Layer 2: Explicit static `ask` red line & protected file/MCP guards — NEVER overridable by Layer 4 or Layer 5 LLM.
+          if (decision?.kind === "ask") {
+            this.permissionRequests.set(message.id, {
+              sessionId,
+              rejectOptionIds: rejectOptionIds(message.params.options),
+              ...(this.auditLogger
+                ? {
+                    audit: {
+                      sessionId,
+                      mode: session.modeId,
+                      tool: typeof message.params?.toolCall?.name === "string" ? message.params.toolCall.name : "run_command",
+                      target: "",
+                      commandHead,
+                      layer: "layer2_static_ask",
+                      reason: decision.reason ?? "static_ask",
+                    },
+                  }
+                : {}),
+            });
+            return this.options.toClient(line);
+          }
+
+          // Layer 4: Deterministic Structural Safe Allow (only reached when Layer 1 & Layer 2 did not flag an invariant).
+          if (decision?.kind === "allow") {
+            this.auditLogger?.append({
+              ts: new Date().toISOString(),
+              sessionId,
+              mode: session.modeId,
+              tool: typeof message.params?.toolCall?.name === "string" ? message.params.toolCall.name : "unknown",
+              target: "",
+              commandHead,
+              layer: "layer4_static",
+              policyVersion,
+              verdict: "allow",
+              userDecision: null,
+            });
+            return this.options.toAgent(
+              JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { outcome: { outcome: "selected", optionId: decision.optionId } } }),
+            );
+          }
+
+          // Layer 5 (Active Mode): evaluate remaining shell commands with local Qwen 4 + rich trusted CODE_FACTS.
+          if (shellInfo && this.classifierActiveEnabled && allowOnceOptionId(message.params?.options)) {
+            const allowOpt = allowOnceOptionId(message.params?.options);
+            const reqId = message.id;
+            const reqTool = typeof message.params?.toolCall?.name === "string" ? message.params.toolCall.name : "run_command";
+            const reqMode = session.modeId;
+            const reqRejects = rejectOptionIds(message.params.options);
+            const consent = claimTaskConsent({
+              provider: "antigravity-plus", threadId: this.options.threadId, cwd: sessionCwd, command: shellInfo.commandLine,
+            });
+            const exactTaskConsent = consent?.exact === true;
+            const codeFacts = buildCommandCodeFacts(shellInfo.commandLine, rules, {
+              provider: "antigravity",
+              bypassSandbox: shellInfo.bypassSandbox,
+              cwd: sessionCwd,
+              threadId: this.options.threadId,
+              appDataDir: this.settingsPermissions.appDataDir,
+              exactTaskConsent,
+              policyVersion: 3,
+            });
+
+            // Sandbox-bypass eligibility guard: an untrusted cwd with no matching global allow rule
+            // and no task consent cannot silently escape the OS sandbox via Layer 5.
+            const sandboxEligible =
+              !shellInfo.bypassSandbox ||
+              codeFacts.cwd_in_trusted_workspace ||
+              codeFacts.global_allow_matches.length > 0 ||
+              consent !== undefined;
+            if (!sandboxEligible) {
+              this.permissionRequests.set(reqId, {
+                sessionId,
+                rejectOptionIds: reqRejects,
+                ...(this.auditLogger
+                  ? {
+                      audit: {
+                        sessionId,
+                        mode: reqMode,
+                        tool: reqTool,
+                        target: "",
+                        commandHead,
+                        layer: "layer1_pregate",
+                        reason: "sandbox_escape",
+                      },
+                    }
+                  : {}),
+              });
+              return this.options.toClient(line);
+            }
+
+            const pending = { sessionId };
+            const epoch = session.epoch;
+            this.pendingClassifications.set(reqId, pending);
+            void this.classifier.classify(shellInfo.commandLine, codeFacts as unknown as Record<string, unknown>, consent?.action).then(cls => {
+              if (this.pendingClassifications.get(reqId) !== pending) return;
+              const stillActive =
+                !this.cancelledSessions.has(sessionId) &&
+                !this.hasActiveCompaction(sessionId) &&
+                this.sessions.get(sessionId) === session && session.modeId === reqMode && session.epoch === epoch;
+              const latest = settingsPermissionDecision(message, this.settingsPermissions.load(sessionCwd, true), {
+                cwd: sessionCwd,
+                bypassSandbox: shellInfo.bypassSandbox,
+                threadId: this.options.threadId,
+                activeQwen: true,
+                appDataDir: this.settingsPermissions.appDataDir,
+              });
+              this.pendingClassifications.delete(reqId);
+              if (latest?.kind === "deny") {
+                this.deniedSessions.add(sessionId);
+                this.options.toAgent(JSON.stringify({ jsonrpc: "2.0", id: reqId, result: { outcome: { outcome: "selected", optionId: latest.optionId } } }));
+                return;
+              }
+              if (cls.verdict === "allow" && cls.status === "allow" && latest?.kind !== "ask" && allowOpt && stillActive) {
+                this.options.log?.(`permission-gate Qwen4 auto-approved (${cls.latencyMs}ms)`);
+                this.auditLogger?.append({
+                  ts: new Date().toISOString(),
+                  sessionId,
+                  mode: reqMode,
+                  tool: reqTool,
+                  target: "",
+                  commandHead,
+                  layer: "layer5_qwen4_active",
+                  policyVersion: 3,
+                  exactTaskConsent,
+                  verdict: "allow",
+                  shadowVerdict: cls.status,
+                  shadowLatencyMs: cls.latencyMs,
+                  userDecision: null,
+                });
+                this.options.toAgent(
+                  JSON.stringify({ jsonrpc: "2.0", id: reqId, result: { outcome: { outcome: "selected", optionId: allowOpt } } }),
+                );
+                return;
+              }
+              this.permissionRequests.set(reqId, {
+                sessionId,
+                rejectOptionIds: reqRejects,
+                ...(this.auditLogger
+                  ? {
+                      audit: {
+                        sessionId,
+                        mode: reqMode,
+                        tool: reqTool,
+                        target: "",
+                        commandHead,
+                        layer: "layer5_qwen4_active",
+                        reason: stillActive ? cls.status : "cancelled_during_classify",
+                        shadowPromise: Promise.resolve(cls),
+                        exactTaskConsent,
+                      },
+                    }
+                  : {}),
+              });
+              this.options.toClient(line);
+            }).catch(() => {
+              if (this.pendingClassifications.get(reqId) !== pending) return;
+              this.pendingClassifications.delete(reqId);
+              this.permissionRequests.set(reqId, { sessionId, rejectOptionIds: reqRejects });
+              this.options.toClient(line);
+            });
+            return;
+          }
+
+          // Layer 5 (Shadow Mode): fire non-blocking Qwen 4 classification and join with user reply in notePermissionReply.
+          let shadowPromise: Promise<Qwen4Classification> | undefined;
+          if (shellInfo && this.classifierShadowEnabled && this.auditLogger) {
+            const codeFacts = buildCommandCodeFacts(shellInfo.commandLine, rules, {
+              provider: "antigravity",
+              bypassSandbox: shellInfo.bypassSandbox,
+              cwd: sessionCwd,
+              threadId: this.options.threadId,
+              appDataDir: this.settingsPermissions.appDataDir,
+              exactTaskConsent: false,
+              policyVersion: 1,
+            });
+            shadowPromise = this.classifier.classify(shellInfo.commandLine, codeFacts as unknown as Record<string, unknown>);
+          }
+
+          if (this.auditLogger) {
+            this.permissionRequests.set(message.id, {
+              sessionId,
+              rejectOptionIds: rejectOptionIds(message.params.options),
+              audit: {
+                sessionId,
+                mode: session.modeId,
+                tool: typeof message.params?.toolCall?.name === "string" ? message.params.toolCall.name : "run_command",
+                target: "",
+                commandHead,
+                layer: shadowPromise ? "layer5_qwen4_shadow" : "layer6_human",
+                shadowPromise,
+              },
+            });
+            return this.options.toClient(line);
+          }
+        }
       }
       if (typeof sessionId === "string") {
         this.permissionRequests.set(message.id, { sessionId, rejectOptionIds: rejectOptionIds(message.params.options) });
@@ -1088,7 +1502,10 @@ export class AgyAcpProxy {
         this.newSessionRequests.delete(message.id);
         const sessionId = message.result?.sessionId;
         if (typeof sessionId === "string") {
-          this.sessions.set(sessionId, { cwd: context.cwd, mcpServers: context.mcpServers });
+          this.sessions.set(sessionId, {
+            cwd: context.cwd,
+            mcpServers: context.mcpServers,
+          });
           this.seedSwarmBoardCursor(sessionId, context.isFork === true);
           if (context.instructions !== undefined) this.options.store.set(sessionId, context.instructions);
           if (this.options.deleteEphemeralSession && !context.isFork && !this.ephemeralDisqualified) {
@@ -1164,6 +1581,9 @@ export class AgyAcpProxy {
     this.swarmToolDecisions.delete(sessionId);
     for (const [id, request] of this.permissionRequests) {
       if (request.sessionId === sessionId) this.permissionRequests.delete(id);
+    }
+    for (const [id, pending] of this.pendingClassifications) {
+      if (pending.sessionId === sessionId) this.pendingClassifications.delete(id);
     }
   }
 
@@ -1300,7 +1720,52 @@ export class AgyAcpProxy {
     if (!request) return;
     this.permissionRequests.delete(message.id);
     const outcome = message.result?.outcome;
-    if (outcome?.outcome === "selected" && request.rejectOptionIds.has(outcome.optionId)) this.deniedSessions.add(request.sessionId);
+    const selectedOptionId = outcome?.outcome === "selected" && typeof outcome.optionId === "string" ? outcome.optionId : null;
+    const wasRejected = selectedOptionId !== null && request.rejectOptionIds.has(selectedOptionId);
+    if (wasRejected) this.deniedSessions.add(request.sessionId);
+
+    const audit = request.audit;
+    if (audit && this.auditLogger) {
+      const logger = this.auditLogger;
+      const userDecision = wasRejected ? "reject_once" : selectedOptionId ? "allow_once" : "cancelled";
+      const policyVersion = this.classifierActiveEnabled ? 3 : 1;
+      if (audit.shadowPromise) {
+        void audit.shadowPromise.then(shadow => {
+          logger.append({
+            ts: new Date().toISOString(),
+            sessionId: audit.sessionId,
+            mode: audit.mode,
+            tool: audit.tool,
+            target: audit.target,
+            commandHead: audit.commandHead,
+            layer: audit.layer,
+            verdict: "ask",
+            reason: audit.reason,
+            shadowVerdict: shadow.status,
+            policyVersion,
+            exactTaskConsent: audit.exactTaskConsent,
+            shadowLatencyMs: shadow.latencyMs,
+            userDecision,
+          });
+        });
+      } else {
+        logger.append({
+          ts: new Date().toISOString(),
+          sessionId: audit.sessionId,
+          mode: audit.mode,
+          tool: audit.tool,
+          target: audit.target,
+          commandHead: audit.commandHead,
+          layer: audit.layer,
+          verdict: "ask",
+          reason: audit.reason,
+          policyVersion,
+          shadowVerdict: null,
+          shadowLatencyMs: null,
+          userDecision,
+        });
+      }
+    }
   }
 
   private clearDenialOnAgentMessage(message: Json): void {
@@ -1713,6 +2178,7 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
     toAgent,
     toClient,
     store: createInstructionStore(ephemeralDiscovery ? undefined : stateDir, appDataDir, log),
+    threadId,
     appDataDir,
     ...(pendingLaunch.instructions !== undefined ? { launchInstructions: pendingLaunch.instructions } : {}),
     ...(pendingLaunch.requireRestore ? { requireRestore: true } : {}),

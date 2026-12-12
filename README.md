@@ -36,6 +36,20 @@ As of BB `0.52` and `agy 1.5.31`, BB's built-in Antigravity ACP provider include
 bb plugin install antigravity-plus
 ```
 
+### Hybrid Permission Gate (`feat/settings-permissions` fork)
+
+Active Auto mode uses Policy v3 in the ACP proxy and the BB-scoped Pi extension. Common inspections, semantic read/draft MCP tools, trusted workspace scripts, and literal task comments pass locally. Remaining shell commands go to local Qwen 4 with trusted host-computed facts, with confirmation on ambiguity, timeout, or failure. Explicit restrictions, sensitive files, destructive operations, and untrusted sandbox escapes retain independent checks. See the guide for the scope of BB Agents consent and the legacy fallback.
+
+- **Full architecture, benchmarks & config:** [docs/PERMISSIONS-GATE.md](docs/PERMISSIONS-GATE.md)
+- **Installation skill** [skills/install-permission-gate/SKILL.md](skills/install-permission-gate/SKILL.md)
+- **Local Qwen 4 setup on Apple Silicon** [skills/setup-local-qwen4-mac/SKILL.md](skills/setup-local-qwen4-mac/SKILL.md)
+
+```sh
+# Install this fork directly in BB
+bb plugin remove antigravity-plus
+bb plugin install git:https://github.com/denya/bb-plugin-antigravity-plus.git@feat/settings-permissions --yes
+```
+
 Requires BB `0.50+`, Node.js `22+`, and Antigravity CLI `1.5.0+` (`1.5.4+` for Auto, `1.5.14+` for `/compact`, `1.5.18+` for `ask_question` cards) signed in on the target host (`agy acp --login`). See [Getting started](#getting-started) for full setup and remote hosts.
 
 ## Screenshots
