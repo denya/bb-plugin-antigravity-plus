@@ -584,12 +584,15 @@ export function createBackgroundTaskTracker(options: {
     persistTasks(thread, [...recovered, ...active], true);
     return results;
   }
+  function closeThread(thread: string): BackgroundTaskDelta[] {
+    return [...reconcilePersisted(thread), ...clearThread(thread, true)];
+  }
   function handleInboundRequest(request: unknown): BackgroundTaskDelta[] {
     const message = request as { method?: string; params?: { threadId?: string } } | null;
     if (!message || typeof message.params?.threadId !== 'string') return [];
     const thread = message.params.threadId;
     const method = message.method ?? '';
-    if (method === 'thread/stop' || method === 'thread/discard') return [...reconcilePersisted(thread), ...clearThread(thread, true)];
+    if (method === 'thread/stop' || method === 'thread/discard') return closeThread(thread);
     if (method === 'thread/resume' || method === 'turn/start' || method === 'thread/compact') return reconcilePersisted(thread);
     return [];
   }
@@ -696,6 +699,8 @@ export function createBackgroundTaskTracker(options: {
         const injectedText = handleTurnBoundary(params.threadId, entry?.status);
         if (typeof injectedText === 'string') ordered.push(...silentTurnInjection(injectedText));
         boundaryIndex = ordered.length;
+      } else if ((entry?.kind === 'session.ended' || entry?.kind === 'session.reset') && boundaryIndex === undefined) {
+        boundaryIndex = ordered.length;
       }
       ordered.push(entry);
       if (ignoreToolOutput) continue;
@@ -720,7 +725,7 @@ export function createBackgroundTaskTracker(options: {
       queue.push(event);
       pending.set(event.toolCallId, queue);
     },
-    handleToolEventForThread, inspectTextForCompletions, getActiveTasks, clearThread,
+    handleToolEventForThread, inspectTextForCompletions, getActiveTasks, clearThread, closeThread,
     processStdoutMessage,
     processStdoutLine(line: string): string[] {
       let message: unknown;
@@ -728,7 +733,6 @@ export function createBackgroundTaskTracker(options: {
       return [processStdoutMessage(message) ? JSON.stringify(message) : line];
     },
     handleInboundRequest,
-    onSessionEnded(threadId: string) { clearThread(threadId); },
     dispose() {
       if (disposed) return;
       flushPendingWrites();

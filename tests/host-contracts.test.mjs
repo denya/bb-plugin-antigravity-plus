@@ -1870,3 +1870,178 @@ test('real bridge keeps Full access auto-approving sandbox escapes and subagents
     },
   );
 });
+
+test('session.ended and non-opening session.reset emit interrupted background-task closes before removing state', posix, async t => {
+  const { root, env, stateDir } = setupFakeAgy(t, recorder);
+  const script = `
+import assert from 'node:assert/strict';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { threadDeltaNotificationParamsSchema } from '@get-bb/plugin-sdk/provider-bridge';
+import { experimental_providerBridge as bridge } from './host.ts';
+import { experimental_acpProviderBridge as sdkBridge } from '@get-bb/plugin-sdk/provider-bridge/acp';
+
+const [dataDir] = process.argv.slice(1);
+const tasksFile = join(dataDir, 'background-tasks.json');
+mkdirSync(dataDir, { recursive: true });
+const now = Date.now();
+writeFileSync(tasksFile, JSON.stringify({
+  version: 1,
+  tasks: [
+    { threadId: 'thr-end', taskId: 'persisted-end', taskType: 'local_bash', description: 'persisted end task', parentToolCallId: 'call:persisted-end', startedAt: now },
+    { threadId: 'thr-reset', taskId: 'persisted-reset', taskType: 'local_bash', description: 'persisted reset task', parentToolCallId: 'call:persisted-reset', startedAt: now },
+    { threadId: 'thr-other', taskId: 'persisted-other', taskType: 'local_bash', description: 'other thread task', parentToolCallId: 'call:persisted-other', startedAt: now },
+  ],
+}) + '\\n');
+
+const origWrite = process.stdout.write.bind(process.stdout);
+const emitted = [];
+process.stdout.write = chunk => {
+  const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+  for (const line of text.split('\\n')) {
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === 'thread/delta') {
+      const parsed = threadDeltaNotificationParamsSchema.safeParse(msg.params);
+      assert.ok(parsed.success, 'emitted thread/delta must satisfy SDK schema: ' + JSON.stringify(parsed.error?.issues));
+    }
+    emitted.push(msg);
+  }
+  return true;
+};
+const origForward = sdkBridge.handleLine;
+sdkBridge.handleLine = () => {};
+
+const bgCloseDelta = (toolCallId, taskId) => {
+  const update = {
+    toolCallId,
+    sessionUpdate: 'tool_call_update',
+    name: 'run_command',
+    title: 'run_command',
+    status: 'completed',
+    rawInput: { CommandLine: 'sleep 30' },
+    content: [{ type: 'content', content: { type: 'text', text: \`Tool is running as a background task with task id: \${taskId}\\nTask Description: build \${taskId}\\n\` } }],
+  };
+  return {
+    kind: 'item.close',
+    key: { providerItemId: toolCallId },
+    status: 'completed',
+    item: { type: 'command', command: 'sleep 30', cwd: '/tmp' },
+    resultText: \`Tool is running as a background task with task id: \${taskId}\`,
+    noTurnFallback: { rawType: 'session/update', raw: { jsonrpc: '2.0', method: 'session/update', params: { update } } },
+  };
+};
+
+const persistedIds = () => JSON.parse(readFileSync(tasksFile, 'utf8')).tasks.map(task => task.taskId).sort();
+const deltasSince = from => emitted.slice(from).filter(m => m.method === 'thread/delta').flatMap(m => m.params.deltas);
+
+bridge.start({ dataDir });
+
+// 1. session.ended must emit interrupted closes for both active and persisted tasks strictly before session.ended.
+process.stdout.write(JSON.stringify({
+  jsonrpc: '2.0', method: 'thread/delta',
+  params: { threadId: 'thr-end', deltas: [bgCloseDelta('cmd_end_1', 'active-end')] },
+}) + '\\n');
+assert.ok(persistedIds().includes('active-end'));
+
+const beforeEnd = emitted.length;
+process.stdout.write(JSON.stringify({
+  jsonrpc: '2.0', method: 'thread/delta',
+  params: { threadId: 'thr-end', deltas: [{ kind: 'session.ended' }] },
+}) + '\\n');
+const endDeltas = deltasSince(beforeEnd);
+const endIdx = endDeltas.findIndex(d => d.kind === 'session.ended');
+assert.ok(endIdx >= 2, 'session.ended must be preceded by both interrupted close deltas: ' + JSON.stringify(endDeltas));
+const endCloses = endDeltas.slice(0, endIdx).filter(d => d.kind === 'item.close' && d.item?.type === 'backgroundTask');
+assert.deepEqual(
+  endCloses.map(d => [d.key.providerItemId, d.status, d.item.taskStatus]).sort(),
+  [
+    ['task:active-end', 'interrupted', 'stopped'],
+    ['task:persisted-end', 'interrupted', 'stopped'],
+  ],
+);
+assert.deepEqual(persistedIds(), ['persisted-other', 'persisted-reset'], 'session.ended must remove only thr-end tasks from disk');
+
+// 2. Compound delta batch ([item.open(bgTask), session.ended]) must keep open -> interrupted close -> session.ended order.
+const beforeCompound = emitted.length;
+process.stdout.write(JSON.stringify({
+  jsonrpc: '2.0', method: 'thread/delta',
+  params: { threadId: 'thr-compound', deltas: [bgCloseDelta('cmd_comp_1', 'active-compound'), { kind: 'session.ended' }] },
+}) + '\\n');
+const compoundDeltas = deltasSince(beforeCompound);
+const compOpenIdx = compoundDeltas.findIndex(d => d.kind === 'item.open' && d.key?.providerItemId === 'task:active-compound');
+const compCloseIdx = compoundDeltas.findIndex(d => d.kind === 'item.close' && d.key?.providerItemId === 'task:active-compound' && d.status === 'interrupted');
+const compEndIdx = compoundDeltas.findIndex(d => d.kind === 'session.ended');
+assert.ok(compOpenIdx !== -1 && compCloseIdx > compOpenIdx && compEndIdx > compCloseIdx,
+  'compound frame must order item.open -> interrupted item.close -> session.ended: ' + JSON.stringify(compoundDeltas));
+assert.equal(persistedIds().includes('active-compound'), false, 'compound session.ended must remove task from disk');
+
+// 3. Opening thread/identity + session.reset must NOT close tasks; a subsequent non-opening session.reset MUST.
+const beforeOpeningReset = emitted.length;
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'thread/identity', params: { threadId: 'thr-reset', providerThreadId: 'sess-reset' } }) + '\\n');
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'thread/delta', params: { threadId: 'thr-reset', deltas: [{ kind: 'session.reset' }] } }) + '\\n');
+const openingResetCloses = deltasSince(beforeOpeningReset).filter(d => d.kind === 'item.close' && d.item?.type === 'backgroundTask');
+assert.deepEqual(openingResetCloses, [], 'opening session.reset must not close background tasks');
+assert.ok(persistedIds().includes('persisted-reset'), 'opening session.reset must preserve persisted task on disk');
+
+process.stdout.write(JSON.stringify({
+  jsonrpc: '2.0', method: 'thread/delta',
+  params: { threadId: 'thr-reset', deltas: [bgCloseDelta('cmd_reset_1', 'active-reset')] },
+}) + '\\n');
+const beforeRealReset = emitted.length;
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'thread/delta', params: { threadId: 'thr-reset', deltas: [{ kind: 'session.reset' }] } }) + '\\n');
+const realResetDeltas = deltasSince(beforeRealReset);
+const resetIdx = realResetDeltas.findIndex(d => d.kind === 'session.reset');
+assert.ok(resetIdx >= 2, 'non-opening session.reset must be preceded by interrupted closes: ' + JSON.stringify(realResetDeltas));
+const realResetCloses = realResetDeltas.slice(0, resetIdx).filter(d => d.kind === 'item.close' && d.item?.type === 'backgroundTask');
+assert.deepEqual(
+  realResetCloses.map(d => [d.key.providerItemId, d.status, d.item.taskStatus]).sort(),
+  [
+    ['task:active-reset', 'interrupted', 'stopped'],
+    ['task:persisted-reset', 'interrupted', 'stopped'],
+  ],
+);
+assert.deepEqual(persistedIds(), ['persisted-other'], 'non-opening session.reset must remove thr-reset tasks from disk');
+
+// 4. When session.ended arrives before a request-form thread/stop reply, close once on session.ended and do not duplicate on reply.
+process.stdout.write(JSON.stringify({
+  jsonrpc: '2.0', method: 'thread/delta',
+  params: { threadId: 'thr-race', deltas: [bgCloseDelta('cmd_race_1', 'active-race')] },
+}) + '\\n');
+bridge.handleLine(JSON.stringify({ jsonrpc: '2.0', id: 50, method: 'thread/stop', params: { threadId: 'thr-race' } }));
+const beforeRaceEnd = emitted.length;
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'thread/delta', params: { threadId: 'thr-race', deltas: [{ kind: 'session.ended' }] } }) + '\\n');
+const raceEndDeltas = deltasSince(beforeRaceEnd);
+const raceEndCloses = raceEndDeltas.filter(d => d.kind === 'item.close' && d.key?.providerItemId === 'task:active-race' && d.status === 'interrupted');
+assert.equal(raceEndCloses.length, 1, 'session.ended ahead of thread/stop reply must emit interrupted close');
+assert.equal(persistedIds().includes('active-race'), false);
+
+const beforeStopReply = emitted.length;
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 50, result: { ok: true } }) + '\\n');
+const stopReplyDeltas = deltasSince(beforeStopReply);
+assert.deepEqual(stopReplyDeltas, [], 'subsequent thread/stop reply must not emit duplicate close deltas');
+
+// 5. Same race for thread/discard with a persisted task from a prior host process (no active in-memory tasks).
+bridge.handleLine(JSON.stringify({ jsonrpc: '2.0', id: 51, method: 'thread/discard', params: { threadId: 'thr-other' } }));
+const beforeDiscardEnd = emitted.length;
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'thread/delta', params: { threadId: 'thr-other', deltas: [{ kind: 'session.ended' }] } }) + '\\n');
+const discardEndCloses = deltasSince(beforeDiscardEnd).filter(d => d.kind === 'item.close' && d.key?.providerItemId === 'task:persisted-other' && d.status === 'interrupted');
+assert.equal(discardEndCloses.length, 1, 'session.ended ahead of thread/discard reply must reconcile persisted task');
+assert.deepEqual(persistedIds(), []);
+
+const beforeDiscardReply = emitted.length;
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 51, result: { ok: true } }) + '\\n');
+assert.deepEqual(deltasSince(beforeDiscardReply), [], 'subsequent thread/discard reply must not duplicate close deltas');
+
+sdkBridge.handleLine = origForward;
+origWrite('OK\\n');
+`;
+  const result = spawnSync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', script, stateDir], {
+    cwd: fileURLToPath(new URL('..', import.meta.url)),
+    env,
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.match(result.stdout, /OK/);
+});

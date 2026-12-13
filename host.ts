@@ -635,8 +635,18 @@ function processBridgeOutputLine(line: string): string[] {
     // The SDK emits identity then reset when a new worker opens. Keep the state staged for that worker,
     // keyed per thread so interleaved messages from other threads cannot clobber the opening marker.
     const wasOpeningIdentity = openingIdentityThreads.delete(params.threadId);
-    if (params.deltas.some((delta: { kind?: unknown }) => delta?.kind === "session.ended" ||
-      (delta?.kind === "session.reset" && !wasOpeningIdentity))) {
+    const sessionEndIndex = params.deltas.findIndex((delta: { kind?: unknown }) => delta?.kind === "session.ended" ||
+      (delta?.kind === "session.reset" && !wasOpeningIdentity));
+    if (sessionEndIndex !== -1) {
+      const closeDeltas = getBackgroundTaskTracker().closeThread(params.threadId);
+      if (closeDeltas.length > 0) {
+        params.deltas = [
+          ...params.deltas.slice(0, sessionEndIndex),
+          ...closeDeltas,
+          ...params.deltas.slice(sessionEndIndex),
+        ];
+        tasksChanged = true;
+      }
       notifyThreadLifecycle("onSessionEnded", params.threadId);
     }
   }

@@ -1087,3 +1087,30 @@ test('polling a FIFO transcript path does not block the host event loop', { skip
   assert.equal(tr.getActiveTasks('t').length, 1);
   assert.equal(lstatSync(fifoTranscript).isFIFO(), true);
 });
+
+test('closeThread emits interrupted closes for active and persisted tasks, stays idempotent, and leaves dispose persistence intact', t => {
+  const path = statePath(t);
+  const first = tracker(t, { persistPath: path });
+  first.handleToolEventForThread('thr-1', command('persisted-1'));
+  first.handleToolEventForThread('thr-other', command('untouched-1'));
+  first.dispose();
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')).tasks.map(r => r.taskId).sort(), ['persisted-1', 'untouched-1']);
+
+  const restarted = tracker(t, { persistPath: path });
+  restarted.handleToolEventForThread('thr-1', command('active-1'));
+  const closed = restarted.closeThread('thr-1');
+  assert.deepEqual(
+    closed.map(d => [d.key.providerItemId, d.status, d.item.taskStatus]).sort(),
+    [
+      ['task:active-1', 'interrupted', 'stopped'],
+      ['task:persisted-1', 'interrupted', 'stopped'],
+    ],
+  );
+  assert.deepEqual(restarted.getActiveTasks('thr-1'), []);
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')).tasks.map(r => r.taskId), ['untouched-1']);
+  assert.deepEqual(restarted.closeThread('thr-1'), []);
+  assert.deepEqual(restarted.handleInboundRequest({ method: 'thread/stop', params: { threadId: 'thr-1' } }), []);
+  assert.deepEqual(restarted.handleInboundRequest({ method: 'thread/discard', params: { threadId: 'thr-1' } }), []);
+  restarted.dispose();
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')).tasks.map(r => r.taskId), ['untouched-1']);
+});

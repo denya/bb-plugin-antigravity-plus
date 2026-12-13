@@ -75,7 +75,10 @@ resumes, forks, changes accounts, or shuts down.
   entries (`BoundedMap`, evicting the oldest write if disk stays persistently
   unreadable or oversized), and preserves oversized, non-regular, or
   non-`ENOENT` unreadable state files instead of overwriting other hosts'
-  tasks on flush or startup GC.
+  tasks on flush or startup GC. `closeThread` is the single closing teardown
+  path for `thread/stop`, `thread/discard`, `session.ended`, and non-opening
+  `session.reset`, emitting `interrupted` `item.close` deltas for active and
+  persisted tasks before removing them from disk.
 - `dialect.ts` uses SDK types for items and presentations, sets
   `deferBridgeTools: true` (matching BB's built-in `antigravity` dialect so
   `bb-bridge` stays within `agy`'s MCP tool budget via `bb_search_tools` and
