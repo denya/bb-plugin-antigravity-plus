@@ -1754,71 +1754,119 @@ test('real bridge isolates active-turn approvals, turn/steer, and subsequent par
 
 test('real bridge keeps Full access auto-approving sandbox escapes and subagents when overlapping a rejected tightening turn', posix, async t => {
   const { root, env } = setupFakeAgy(t, fakeAcp);
-  await withHost({ ...env, FAKE_ACP_CONFIG_OPTIONS: '1' }, async ({ call, waitFor, messages }) => {
-    const base = sessionParams(root, 'real-full-overlap');
-    const fullEnabledOptions = {
-      ...base.options,
-      permissionMode: 'full',
-      permissionScope: 'full',
-      approvalReviewer: null,
-      permissionEscalation: null,
-      model: 'default-model',
-      providerOptions: {
-        ...base.options.providerOptions,
-        autoApprove: false,
-        subagentsDisabled: false,
-      },
-    };
-    const started = await call('thread/start', { ...base, options: fullEnabledOptions });
-    const providerThreadId = started.result?.providerThreadId;
-    assert.ok(providerThreadId, JSON.stringify(started));
-
-    for (const [label, promptText, reqSuffix] of [
-      ['sandbox-escape', 'sandbox-escape-test', 'a'],
-      ['subagent', 'subagent-test', 'b'],
-    ]) {
-      const from = messages.length;
-      // R1 tightens subagentsDisabled=true and awaits a session/set_config_option(model) call that fake-acp rejects after 40ms.
-      const tighteningPromise = call('turn/start', {
-        ...base,
-        providerThreadId,
-        clientRequestId: `creq_23456789f${reqSuffix}`,
-        input: [{ type: 'text', text: 'tightening-rejected' }],
-        options: {
-          ...fullEnabledOptions,
-          model: 'reject-model',
-          providerOptions: { ...fullEnabledOptions.providerOptions, subagentsDisabled: true },
-        },
-      });
-      // R2 arrives immediately while R1 is pending, omits subagentsDisabled, and gets downgraded to accept-edits on the wire.
-      const partialFullPromise = call('turn/start', {
-        ...base,
-        providerThreadId,
-        clientRequestId: `creq_23456789g${reqSuffix}`,
-        input: [{ type: 'text', text: promptText }],
-        options: {
-          permissionMode: 'full',
-          permissionScope: 'full',
-          approvalReviewer: null,
-          permissionEscalation: null,
-          model: 'default-model',
-          providerOptions: { acpLaunchSpec: base.options.providerOptions.acpLaunchSpec },
-        },
-      });
-
-      const [tighteningReply, partialFullReply] = await Promise.all([tighteningPromise, partialFullPromise]);
-      assert.ok(tighteningReply.error, `${label}: tightening R1 must fail: ${JSON.stringify(tighteningReply)}`);
-      assert.ok(partialFullReply.result, `${label}: partial Full R2 must succeed: ${JSON.stringify(partialFullReply)}`);
-
-      const turnEvent = await waitFor(m => messages.indexOf(m) >= from && (m.method === 'interaction/request' || m.params?.deltas?.some(d => d.kind === 'item.textDelta')));
-      assert.notEqual(turnEvent.method, 'interaction/request', `${label}: accepted wire-downgraded Full turn must auto-approve instead of emitting interaction/request to BB`);
-      assert.match(JSON.stringify(turnEvent), /\\"optionId\\":\\"yes\\"/, `${label}: wire-downgraded Full R2 must auto-approve without hanging`);
-      await waitFor(m => messages.indexOf(m) >= from && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
-      assert.equal(
-        messages.slice(from).some(m => m.method === 'interaction/request'),
-        false,
-        `${label}: accepted wire-downgraded Full turn must never emit interaction/request to BB`,
-      );
+  const gateDir = join(root, 'reject-gate');
+  const traceFile = join(root, 'sdk-trace.jsonl');
+  mkdirSync(gateDir, { recursive: true });
+  const readTrace = () => (existsSync(traceFile)
+    ? readFileSync(traceFile, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+    : []);
+  async function waitUntil(predicate, label) {
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      const value = predicate();
+      if (value) return value;
+      await new Promise(resolve => setTimeout(resolve, 5));
     }
-  });
+    assert.fail(`Timed out waiting for ${label}`);
+  }
+
+  await withHost(
+    { ...env, FAKE_ACP_CONFIG_OPTIONS: '1', FAKE_ACP_REJECT_GATE_DIR: gateDir, BB_TEST_SDK_TRACE_FILE: traceFile },
+    async ({ call, waitFor, messages }) => {
+      const base = sessionParams(root, 'real-full-overlap');
+      const fullEnabledOptions = {
+        ...base.options,
+        permissionMode: 'full',
+        permissionScope: 'full',
+        approvalReviewer: null,
+        permissionEscalation: null,
+        model: 'default-model',
+        providerOptions: {
+          ...base.options.providerOptions,
+          autoApprove: false,
+          subagentsDisabled: false,
+        },
+      };
+      const started = await call('thread/start', { ...base, options: fullEnabledOptions });
+      const providerThreadId = started.result?.providerThreadId;
+      assert.ok(providerThreadId, JSON.stringify(started));
+
+      let seq = 0;
+      for (const [label, promptText, reqSuffix] of [
+        ['sandbox-escape', 'sandbox-escape-test', 'a'],
+        ['subagent', 'subagent-test', 'b'],
+      ]) {
+        seq += 1;
+        const from = messages.length;
+        const traceFrom = readTrace().length;
+        const r2ClientRequestId = `creq_23456789g${reqSuffix}`;
+
+        // R1 tightens subagentsDisabled=true and suspends inside fake-acp's session/set_config_option(model) until explicitly released.
+        const tighteningPromise = call('turn/start', {
+          ...base,
+          providerThreadId,
+          clientRequestId: `creq_23456789f${reqSuffix}`,
+          input: [{ type: 'text', text: 'tightening-rejected' }],
+          options: {
+            ...fullEnabledOptions,
+            model: 'reject-model',
+            providerOptions: { ...fullEnabledOptions.providerOptions, subagentsDisabled: true },
+          },
+        });
+        await waitUntil(() => existsSync(join(gateDir, `arrived-${seq}`)), `${label}: R1 suspended in session/set_config_option`);
+
+        // R2 arrives while R1 is deterministically pending, omits subagentsDisabled, and must be downgraded on the wire to accept-edits.
+        const partialFullPromise = call('turn/start', {
+          ...base,
+          providerThreadId,
+          clientRequestId: r2ClientRequestId,
+          input: [{ type: 'text', text: promptText }],
+          options: {
+            permissionMode: 'full',
+            permissionScope: 'full',
+            approvalReviewer: null,
+            permissionEscalation: null,
+            model: 'default-model',
+            providerOptions: { acpLaunchSpec: base.options.providerOptions.acpLaunchSpec },
+          },
+        });
+
+        const forwardedR2 = await waitUntil(
+          () => readTrace().slice(traceFrom).find(m => m.method === 'turn/start' && m.params?.clientRequestId === r2ClientRequestId),
+          `${label}: R2 forwarded to SDK`,
+        );
+        assert.equal(
+          forwardedR2.params?.options?.permissionMode,
+          'accept-edits',
+          `${label}: overlapping partial Full R2 must be downgraded to accept-edits on the wire`,
+        );
+        assert.match(
+          forwardedR2.params?.options?.instructions ?? '',
+          /bb thread spawn/,
+          `${label}: overlapping partial Full R2 must carry delegation instructions on the wire`,
+        );
+
+        // Release R1's config-option rejection now that R2 has been forwarded downgraded.
+        writeFileSync(join(gateDir, `release-${seq}`), '1');
+
+        const [tighteningReply, partialFullReply] = await Promise.all([tighteningPromise, partialFullPromise]);
+        assert.ok(tighteningReply.error, `${label}: tightening R1 must fail: ${JSON.stringify(tighteningReply)}`);
+        assert.ok(partialFullReply.result, `${label}: partial Full R2 must succeed: ${JSON.stringify(partialFullReply)}`);
+
+        const turnEvent = await waitFor(m => messages.indexOf(m) >= from && (m.method === 'interaction/request' || m.params?.deltas?.some(d => d.kind === 'item.textDelta')));
+        assert.notEqual(turnEvent.method, 'interaction/request', `${label}: accepted wire-downgraded Full turn must auto-approve instead of emitting interaction/request to BB`);
+        assert.match(JSON.stringify(turnEvent), /\\"optionId\\":\\"yes\\"/, `${label}: wire-downgraded Full R2 must auto-approve without hanging`);
+        await waitFor(m => messages.indexOf(m) >= from && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+        assert.equal(
+          messages.slice(from).some(m => m.method === 'interaction/request'),
+          false,
+          `${label}: accepted wire-downgraded Full turn must never emit interaction/request to BB`,
+        );
+
+        // Verify host.ts actually intercepted a real SDK interaction/request and replied allow_once (not native SDK Full auto-approval).
+        const hostApprovalReply = readTrace().slice(traceFrom).find(m => !m.method && m.result?.decision === 'allow_once');
+        assert.ok(hostApprovalReply, `${label}: host.ts must have replied allow_once to a real SDK interaction/request`);
+      }
+    },
+  );
 });

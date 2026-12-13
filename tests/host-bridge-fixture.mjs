@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { threadDeltaNotificationParamsSchema } from '@get-bb/plugin-sdk/provider-bridge';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -17,12 +17,15 @@ if (process.argv[1] === hostFixture) {
   const { experimental_providerBridge: bridge } = await import('../host.ts');
   bridge.start(process.env.BB_TEST_DATA_DIR ? { dataDir: process.env.BB_TEST_DATA_DIR } : undefined);
   const input = createInterface({ input: process.stdin });
-  if (process.env.BB_TEST_THROW_AFTER_STAGING === '1') {
+  if (process.env.BB_TEST_THROW_AFTER_STAGING === '1' || process.env.BB_TEST_SDK_TRACE_FILE) {
     const { experimental_acpProviderBridge: sdkBridge } = await import('@get-bb/plugin-sdk/provider-bridge/acp');
+    const traceFile = process.env.BB_TEST_SDK_TRACE_FILE;
+    let throwResumeOnce = process.env.BB_TEST_THROW_AFTER_STAGING === '1';
     const forward = sdkBridge.handleLine;
     sdkBridge.handleLine = function (line) {
-      if (JSON.parse(line).method === 'thread/resume') {
-        sdkBridge.handleLine = forward;
+      if (traceFile) appendFileSync(traceFile, `${line}\n`);
+      if (throwResumeOnce && JSON.parse(line).method === 'thread/resume') {
+        throwResumeOnce = false;
         throw new Error('Test forwarding failure after staging');
       }
       return forward.call(this, line);

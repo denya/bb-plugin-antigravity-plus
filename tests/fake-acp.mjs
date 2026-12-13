@@ -1,7 +1,10 @@
+import { existsSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 const send = message => process.stdout.write(JSON.stringify(message) + '\n');
 const reply = (id, result) => send({ jsonrpc: '2.0', id, result });
 let promptId;
+let rejectConfigCount = 0;
 const sessionId = process.env.FAKE_ACP_SESSION_ID || 'fake-session';
 createInterface({ input: process.stdin }).on('line', line => {
   const m = JSON.parse(line);
@@ -30,9 +33,22 @@ createInterface({ input: process.stdin }).on('line', line => {
     const configId = m.params?.configId;
     const value = m.params?.value;
     if (value === 'reject-model') {
-      setTimeout(() => {
+      const gateDir = process.env.FAKE_ACP_REJECT_GATE_DIR;
+      if (gateDir) {
+        const seq = ++rejectConfigCount;
+        writeFileSync(join(gateDir, `arrived-${seq}`), '1');
+        const releaseFile = join(gateDir, `release-${seq}`);
+        const waitRelease = () => {
+          if (existsSync(releaseFile)) {
+            send({ jsonrpc: '2.0', id: m.id, error: { code: -32000, message: `Rejected config option ${configId}=${value}` } });
+          } else {
+            setTimeout(waitRelease, 5).unref();
+          }
+        };
+        waitRelease();
+      } else {
         send({ jsonrpc: '2.0', id: m.id, error: { code: -32000, message: `Rejected config option ${configId}=${value}` } });
-      }, 40);
+      }
     } else {
       reply(m.id, {});
     }
