@@ -92,6 +92,8 @@ test('parseUnavailableNotice reads agy transient 5xx notices and ignores 4xx and
     '⚠ Service unavailable (code 5030).',
     '⚠ Warning: request failed.\nUpstream returned UNAVAILABLE (code 503).',
     '⚠ I got a UNAVAILABLE (code 503) error in curl.',
+    '⚠ I got UNAVAILABLE (code 503): retrying later',
+    '⚠ UNAVAILABLE (code 503) happened earlier while testing.',
     '⚠️ Note: the API returned INTERNAL (code 500) so I skipped the deploy; everything else is done.',
     '⚠ Done. Fixed the 503 handler: previously returned UNAVAILABLE (code 503) for valid ids.',
     '⚠ INVALID_ARGUMENT (code 400): upstream service is unavailable (HTTP 503)',
@@ -148,6 +150,8 @@ test('parseApiErrorNotice classifies canonical gRPC 4xx/501 and executor notices
     '⚠ Local dev server returned HTTP 404 on /health.',
     '⚠ Warning: request failed.\nUpstream returned NOT_FOUND (code 404).',
     '⚠ I got a NOT_FOUND (code 404) error in curl.',
+    '⚠ Note: NOT_FOUND (code 404): file missing in repo',
+    '⚠ NOT_FOUND (code 404) happened earlier while testing.',
     '⚠️ Note: the API returned PERMISSION_DENIED (code 403) so I skipped the deploy; everything else is done.',
     '⚠ Done. Fixed the 404 handler: previously returned NOT_FOUND (code 404) for valid ids.',
     '⚠ The agent said: failed to construct executor: foo',
@@ -250,6 +254,12 @@ test('parseTerminalNotice discriminates quota, transient 5xx, and structured API
   assert.deepEqual(parseTerminalNotice('⚠ UNAVAILABLE (code 503): upstream returned (NOT_FOUND (code 404): missing)', 1_000), {
     kind: 'unavailable',
     message: '⚠ UNAVAILABLE (code 503): upstream returned (NOT_FOUND (code 404): missing)',
+    httpStatusCode: 503,
+    providerCode: 'service_unavailable',
+  });
+  assert.deepEqual(parseTerminalNotice('⚠ UNAVAILABLE (code 503): quota limit reached. Resets in 1h.', 1_000), {
+    kind: 'unavailable',
+    message: '⚠ UNAVAILABLE (code 503): quota limit reached. Resets in 1h.',
     httpStatusCode: 503,
     providerCode: 'service_unavailable',
   });

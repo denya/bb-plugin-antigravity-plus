@@ -319,7 +319,7 @@ function pathOpsFor(platform: NodeJS.Platform): typeof posix | typeof win32 {
 
 function isAbsoluteForPlatform(value: string, platform: NodeJS.Platform): boolean {
   if (platform === "win32") {
-    return /^[a-zA-Z]:[\\/]/.test(value) || /^(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+/.test(value);
+    return /^[a-zA-Z]:[\\/]/.test(value) || /^(?:\\\\|\/\/)(?!\.[\\/])[^\\/]+[\\/][^\\/]+/.test(value);
   }
   return posix.isAbsolute(value);
 }

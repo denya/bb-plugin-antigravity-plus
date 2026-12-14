@@ -247,8 +247,9 @@ test('rewriteTrajectoryMetadataWorkspace honors options.platform for win32 URIs 
   assert.ok(uncRewritten instanceof Uint8Array);
   assert.equal(Buffer.from(uncRewritten).includes(Buffer.from('file://server/share/primary%20repo', 'utf8')), true);
 
-  // Drive-less POSIX path is rejected under win32 rather than emitting an invalid drive-less file URL.
+  // Drive-less POSIX path and Windows device-namespace paths are rejected under win32.
   assert.equal(rewriteTrajectoryMetadataWorkspace(blob, '/Users/dev/primary repo', winOpts), null);
+  assert.equal(rewriteTrajectoryMetadataWorkspace(blob, '\\\\.\\C:\\Users\\dev\\primary repo', winOpts), null);
 });
 
 test('syncAgyConversationWorkspace updates SQLite safely under concurrent readers and skips invalid or unchanged targets', t => {
