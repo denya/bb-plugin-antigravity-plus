@@ -439,25 +439,23 @@ export function rewriteTrajectoryMetadataWorkspace(
   for (const field of fields) {
     if (field.fieldNumber === 1 && field.wireType === 2) {
       const uri = workspaceUris.get(field) ?? null;
-      if (entryMatchesAny(uri, oldPrimaryKeys)) {
+      if (entryMatchesAny(uri, oldPrimaryKeys) || entryMatchesAny(uri, targetKeys)) {
         if (!emittedF1) {
           chunks.push(newWorkspaceField);
           emittedF1 = true;
         }
         continue;
       }
-      if (entryMatchesAny(uri, targetKeys)) continue;
       chunks.push(field.raw);
     } else if (field.fieldNumber === 7 && field.wireType === 2) {
       const uri = bytesToUtf8(field.value);
-      if (entryMatchesAny(uri, oldPrimaryKeys)) {
+      if (entryMatchesAny(uri, oldPrimaryKeys) || entryMatchesAny(uri, targetKeys)) {
         if (!emittedF7) {
           chunks.push(newUriField);
           emittedF7 = true;
         }
         continue;
       }
-      if (entryMatchesAny(uri, targetKeys)) continue;
       chunks.push(field.raw);
     } else {
       chunks.push(field.raw);
@@ -498,7 +496,7 @@ export function syncAgyConversationWorkspace(
   let db: SqliteDatabase | undefined;
   try {
     db = new Database(dbPath);
-    db.exec("PRAGMA busy_timeout = 5000");
+    db.exec("PRAGMA busy_timeout = 500");
     const hasTable = db
       .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'trajectory_metadata_blob'")
       .all();

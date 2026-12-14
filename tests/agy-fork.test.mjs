@@ -180,6 +180,16 @@ test('rewriteTrajectoryMetadataWorkspace updates primary workspace, drops stale 
   const promotedText = Buffer.from(promoted).toString('utf8');
   assert.equal(promotedText.split(extraUri).length - 1, 2, 'one entry in field 1 and one entry in field 7, with zero duplicates');
 
+  // Asymmetric blob where field 7 already holds only the target URI keeps that field 7 entry intact.
+  const asymmetric = Buffer.concat([
+    lenField(1, lenField(1, oldUri)),
+    lenField(1, lenField(1, extraUri)),
+    lenField(7, extraUri),
+  ]);
+  const rewrittenAsym = rewriteTrajectoryMetadataWorkspace(asymmetric, '/Users/dev/.bb/thread-storage/thr_1', { realpath: () => null, platform: 'darwin' });
+  assert.ok(rewrittenAsym instanceof Uint8Array);
+  assert.equal(Buffer.from(rewrittenAsym).toString('utf8').split(extraUri).length - 1, 2, 'field 7 must retain the target URI in asymmetric blobs');
+
   // Fail-closed on malformed protobuf, invalid wire type, truncated varint, or missing workspace fields.
   assert.equal(rewriteTrajectoryMetadataWorkspace(Buffer.from([0x0b]), targetDir), null, 'deprecated group wire type 3');
   assert.equal(rewriteTrajectoryMetadataWorkspace(Buffer.from([0x0a, 0x50, 0x01]), targetDir), null, 'truncated length-delimited field');

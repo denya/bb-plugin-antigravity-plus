@@ -1585,7 +1585,7 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
   const disabled = process.env[AGY_ACP_PROXY_SWITCH_ENV] === "0";
   if (!disabled) touchProxyHostCopy(process.argv[1]);
   const Database = disabled ? undefined : await loadSqlite();
-  if (!Database && !disabled) log("node:sqlite is unavailable in this Node.js; session/fork is not offered");
+  if (!Database && !disabled) log("node:sqlite is unavailable in this Node.js; fallback session/fork and workspace directory sync are disabled");
   const appDataDir = resolveAgyAppDataDir(args);
   const stateDir = process.env[AGY_ACP_PROXY_STATE_DIR_ENV] || undefined;
   const threadId = process.env[AGY_ACP_PROXY_THREAD_ID_ENV] || undefined;
