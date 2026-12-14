@@ -123,7 +123,8 @@ test('rewriteTrajectoryMetadataWorkspace updates primary workspace, drops stale 
   const oldPrivateUri = 'file:///private/var/folders/ab/worktree-old';
   const extraUri = 'file:///Users/dev/.bb/thread-storage/thr_1';
   const targetDir = '/Users/dev/projects/primary repo';
-  const targetUri = pathToFileURL(targetDir).href;
+  const targetUri = pathToFileURL(targetDir, { windows: false }).href;
+  const darwinOpts = { realpath: () => null, platform: 'darwin' };
 
   const timestampMsg = Buffer.concat([varintField(1, 1797267819), varintField(2, 920112000)]);
   const negInt64Field = Buffer.concat([
@@ -191,11 +192,63 @@ test('rewriteTrajectoryMetadataWorkspace updates primary workspace, drops stale 
   assert.equal(Buffer.from(rewrittenAsym).toString('utf8').split(extraUri).length - 1, 2, 'field 7 must retain the target URI in asymmetric blobs');
 
   // Fail-closed on malformed protobuf, invalid wire type, truncated varint, or missing workspace fields.
-  assert.equal(rewriteTrajectoryMetadataWorkspace(Buffer.from([0x0b]), targetDir), null, 'deprecated group wire type 3');
-  assert.equal(rewriteTrajectoryMetadataWorkspace(Buffer.from([0x0a, 0x50, 0x01]), targetDir), null, 'truncated length-delimited field');
-  assert.equal(rewriteTrajectoryMetadataWorkspace(lenField(1, Buffer.from([0x0a, 0x50])), targetDir), null, 'malformed inner workspace message');
-  assert.equal(rewriteTrajectoryMetadataWorkspace(lenField(6, SOURCE), targetDir), null, 'no workspace fields');
-  assert.equal(rewriteTrajectoryMetadataWorkspace(blob, 'relative/path'), null, 'relative cwd rejected');
+  assert.equal(rewriteTrajectoryMetadataWorkspace(Buffer.from([0x0b]), targetDir, darwinOpts), null, 'deprecated group wire type 3');
+  assert.equal(rewriteTrajectoryMetadataWorkspace(Buffer.from([0x0a, 0x50, 0x01]), targetDir, darwinOpts), null, 'truncated length-delimited field');
+  assert.equal(rewriteTrajectoryMetadataWorkspace(lenField(1, Buffer.from([0x0a, 0x50])), targetDir, darwinOpts), null, 'malformed inner workspace message');
+  assert.equal(rewriteTrajectoryMetadataWorkspace(lenField(6, SOURCE), targetDir, darwinOpts), null, 'no workspace fields');
+  assert.equal(rewriteTrajectoryMetadataWorkspace(blob, 'relative/path', darwinOpts), null, 'relative cwd rejected');
+  assert.equal(rewriteTrajectoryMetadataWorkspace(blob, 'C:\\Users\\dev\\repo', darwinOpts), null, 'win32 cwd rejected on darwin platform');
+});
+
+test('rewriteTrajectoryMetadataWorkspace honors options.platform for win32 URIs across host OSes', () => {
+  const oldUri = 'file:///C:/Users/dev/worktree-old';
+  const oldCaseAliasUri = 'file:///c:/users/dev/WORKTREE-OLD';
+  const extraUri = 'file:///C:/Users/dev/.bb/thread-storage/thr_1';
+  const targetDir = 'C:\\Users\\dev\\primary repo';
+  const targetUri = pathToFileURL(targetDir, { windows: true }).href;
+  const winOpts = { realpath: () => null, platform: 'win32' };
+
+  const blob = Buffer.concat([
+    lenField(1, Buffer.concat([lenField(1, oldUri), lenField(4, 'feat/win-wt')])),
+    lenField(1, lenField(1, oldCaseAliasUri)),
+    lenField(1, lenField(1, extraUri)),
+    lenField(6, SOURCE),
+    lenField(7, oldUri),
+    lenField(7, oldCaseAliasUri),
+    lenField(7, extraUri),
+  ]);
+
+  // Case-insensitive match on Windows is a no-op.
+  assert.equal(
+    rewriteTrajectoryMetadataWorkspace(blob, 'c:\\users\\dev\\WORKTREE-OLD', winOpts),
+    null,
+  );
+
+  // Rewriting updates primary workspace + field 7, drops case-alias twin and git branch, preserves extra workspace and other fields.
+  const rewritten = rewriteTrajectoryMetadataWorkspace(blob, targetDir, winOpts);
+  assert.ok(rewritten instanceof Uint8Array);
+  const buf = Buffer.from(rewritten);
+  assert.equal(buf.includes(Buffer.from(targetUri, 'utf8')), true);
+  assert.equal(buf.includes(Buffer.from(oldUri, 'utf8')), false);
+  assert.equal(buf.includes(Buffer.from(oldCaseAliasUri, 'utf8')), false);
+  assert.equal(buf.includes(Buffer.from('feat/win-wt', 'utf8')), false);
+  assert.equal(buf.includes(Buffer.from(extraUri, 'utf8')), true);
+  assert.equal(buf.includes(Buffer.from(SOURCE, 'utf8')), true);
+
+  // Idempotent on second call (including forward-slash Windows path form).
+  assert.equal(
+    rewriteTrajectoryMetadataWorkspace(rewritten, 'C:/Users/dev/primary repo/', winOpts),
+    null,
+  );
+
+  // UNC target rewrites cleanly under win32.
+  const uncTarget = '\\\\server\\share\\primary repo';
+  const uncRewritten = rewriteTrajectoryMetadataWorkspace(blob, uncTarget, winOpts);
+  assert.ok(uncRewritten instanceof Uint8Array);
+  assert.equal(Buffer.from(uncRewritten).includes(Buffer.from('file://server/share/primary%20repo', 'utf8')), true);
+
+  // Drive-less POSIX path is rejected under win32 rather than emitting an invalid drive-less file URL.
+  assert.equal(rewriteTrajectoryMetadataWorkspace(blob, '/Users/dev/primary repo', winOpts), null);
 });
 
 test('syncAgyConversationWorkspace updates SQLite safely under concurrent readers and skips invalid or unchanged targets', t => {

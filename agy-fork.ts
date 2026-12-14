@@ -28,7 +28,7 @@
 import { randomUUID } from "node:crypto";
 import { cpSync, copyFileSync, existsSync, lstatSync, realpathSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, normalize, resolve } from "node:path";
+import { isAbsolute, join, normalize, posix, win32 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -313,17 +313,28 @@ function extractWorkspaceUri(subMessage: Uint8Array): string | null | undefined 
   return uri;
 }
 
-function fileUriToPath(uri: string): string | null {
+function pathOpsFor(platform: NodeJS.Platform): typeof posix | typeof win32 {
+  return platform === "win32" ? win32 : posix;
+}
+
+function isAbsoluteForPlatform(value: string, platform: NodeJS.Platform): boolean {
+  if (platform === "win32") {
+    return /^[a-zA-Z]:[\\/]/.test(value) || /^(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+/.test(value);
+  }
+  return posix.isAbsolute(value);
+}
+
+function fileUriToPath(uri: string, platform: NodeJS.Platform): string | null {
   if (!/^file:\/\//i.test(uri)) return null;
   try {
-    return fileURLToPath(uri);
+    return fileURLToPath(uri, { windows: platform === "win32" });
   } catch {
     return null;
   }
 }
 
 function normalizePathKey(path: string, platform: NodeJS.Platform): string {
-  const resolved = resolve(path);
+  const resolved = pathOpsFor(platform).resolve(path);
   return platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
@@ -383,11 +394,12 @@ export function rewriteTrajectoryMetadataWorkspace(
     platform?: NodeJS.Platform;
   } = {},
 ): Uint8Array | null {
-  if (!newCwd || !isAbsolute(newCwd)) return null;
+  const platform = options.platform ?? process.platform;
+  if (!newCwd || !isAbsoluteForPlatform(newCwd, platform)) return null;
   const fields = decodeProtoFields(blob);
   if (fields === null || fields.length === 0) return null;
   const realpathOf = options.realpath ?? defaultRealpath;
-  const platform = options.platform ?? process.platform;
+  const pathOps = pathOpsFor(platform);
 
   const workspaceUris = new Map<ProtoField, string | null>();
   let oldPrimaryUri: string | null = null;
@@ -396,7 +408,7 @@ export function rewriteTrajectoryMetadataWorkspace(
       const uri = extractWorkspaceUri(field.value);
       if (uri === undefined) return null;
       workspaceUris.set(field, uri);
-      if (oldPrimaryUri === null && uri !== null && fileUriToPath(uri) !== null) {
+      if (oldPrimaryUri === null && uri !== null && fileUriToPath(uri, platform) !== null) {
         oldPrimaryUri = uri;
       }
     }
@@ -405,7 +417,7 @@ export function rewriteTrajectoryMetadataWorkspace(
     for (const field of fields) {
       if (field.fieldNumber === 7 && field.wireType === 2) {
         const uri = bytesToUtf8(field.value);
-        if (fileUriToPath(uri) !== null) {
+        if (fileUriToPath(uri, platform) !== null) {
           oldPrimaryUri = uri;
           break;
         }
@@ -413,22 +425,22 @@ export function rewriteTrajectoryMetadataWorkspace(
     }
   }
   if (oldPrimaryUri === null) return null;
-  const oldPrimaryPath = fileUriToPath(oldPrimaryUri);
+  const oldPrimaryPath = fileUriToPath(oldPrimaryUri, platform);
   if (oldPrimaryPath === null) return null;
 
-  const targetPath = resolve(newCwd);
+  const targetPath = pathOps.resolve(newCwd);
   const oldPrimaryKeys = equivalentPathKeys(oldPrimaryPath, realpathOf, platform);
   const targetKeys = equivalentPathKeys(targetPath, realpathOf, platform);
   if (setsOverlap(oldPrimaryKeys, targetKeys)) return null;
 
-  const newUri = pathToFileURL(targetPath).href;
+  const newUri = pathToFileURL(targetPath, { windows: platform === "win32" }).href;
   const newUriBytes = Buffer.from(newUri, "utf8");
   const newWorkspaceField = encodeProtoLengthDelimited(1, encodeProtoLengthDelimited(1, newUriBytes));
   const newUriField = encodeProtoLengthDelimited(7, newUriBytes);
 
   const entryMatchesAny = (uri: string | null, keys: ReadonlySet<string>): boolean => {
     if (uri === null) return false;
-    const path = fileUriToPath(uri);
+    const path = fileUriToPath(uri, platform);
     if (path === null) return false;
     return setsOverlap(equivalentPathKeys(path, realpathOf, platform), keys);
   };
@@ -481,7 +493,7 @@ export function syncAgyConversationWorkspace(
   log: (message: string) => void = () => {},
 ): boolean {
   if (!UUID_PATTERN.test(sessionId)) return false;
-  if (!cwd || !isAbsolute(cwd)) return false;
+  if (!cwd || !isAbsoluteForPlatform(cwd, process.platform)) return false;
   try {
     if (!statSync(cwd).isDirectory()) return false;
   } catch {
