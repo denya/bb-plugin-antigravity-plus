@@ -58,7 +58,8 @@ export type UnavailableProviderCode =
 
 /**
  * Compile-time separation of non-retryable API errors from retryable 5xx/internal categories:
- * TypeScript rejects any accidental 500/502/503/504 or "internal"/"overloaded" entry here.
+ * TypeScript rejects any accidental 500/502/503/504 or "internal"/"overloaded" entry, and
+ * `GrpcApiErrorTable` binds each gRPC key to its matching lowercase `providerCode`.
  */
 export type NonRetryableApiErrorDescriptor =
   | {
@@ -92,6 +93,20 @@ export type ApiErrorDescriptor =
       readonly providerCode: "resource_exhausted";
     };
 
+type GrpcApiErrorTable = {
+  readonly [K in
+    | "INVALID_ARGUMENT"
+    | "FAILED_PRECONDITION"
+    | "OUT_OF_RANGE"
+    | "UNAUTHENTICATED"
+    | "PERMISSION_DENIED"
+    | "NOT_FOUND"
+    | "ALREADY_EXISTS"
+    | "ABORTED"
+    | "RESOURCE_EXHAUSTED"
+    | "UNIMPLEMENTED"]: ApiErrorDescriptor & { readonly providerCode: Lowercase<K> };
+};
+
 const QUOTA_WINDOW_KEY = "antigravity-quota";
 const QUOTA_WINDOW_LABEL = "Antigravity quota";
 /** agy's notices are one or two lines; anything longer is the agent talking. */
@@ -108,7 +123,7 @@ const SERVER_UNAVAILABLE_CUE_PATTERN =
 const HTTP_UNAVAILABLE_CODE_PATTERN =
   /(?<!\bexit(?:ed\s+with)?\s+)\b(?:status\s+code|code|http(?:\/[\d.]+)?|status)\s*[:=]?\s*(500|502|503|504)\b/i;
 const GRPC_API_ERROR_PATTERN =
-  /\b(INVALID_ARGUMENT|FAILED_PRECONDITION|OUT_OF_RANGE|UNAUTHENTICATED|PERMISSION_DENIED|NOT_FOUND|ALREADY_EXISTS|ABORTED|RESOURCE_EXHAUSTED|UNIMPLEMENTED)\s*\(\s*code\s*:?\s*(\d{3})\s*\)/;
+  /(?:^⚠️?\s*|\()\b(INVALID_ARGUMENT|FAILED_PRECONDITION|OUT_OF_RANGE|UNAUTHENTICATED|PERMISSION_DENIED|NOT_FOUND|ALREADY_EXISTS|ABORTED|RESOURCE_EXHAUSTED|UNIMPLEMENTED)\s*\(\s*code\s*:?\s*(\d{3})\s*\)(?::|\s*$|\s*\))/;
 const EXECUTOR_INIT_ERROR_PATTERN = /^⚠️?\s*failed to construct executor:\s*\S/;
 const UNAVAILABLE_STATUS_MAP = new Map<string, {
   readonly httpStatusCode: UnavailableHttpStatusCode;
@@ -119,18 +134,18 @@ const UNAVAILABLE_STATUS_MAP = new Map<string, {
   ["503", { httpStatusCode: 503, providerCode: "service_unavailable" }],
   ["504", { httpStatusCode: 504, providerCode: "deadline_exceeded" }],
 ]);
-const API_ERROR_STATUS_MAP = new Map<string, ApiErrorDescriptor>([
-  ["INVALID_ARGUMENT:400", { category: "bad-request", httpStatusCode: 400, providerCode: "invalid_argument" }],
-  ["FAILED_PRECONDITION:400", { category: "bad-request", httpStatusCode: 400, providerCode: "failed_precondition" }],
-  ["OUT_OF_RANGE:400", { category: "bad-request", httpStatusCode: 400, providerCode: "out_of_range" }],
-  ["UNAUTHENTICATED:401", { category: "unauthorized", httpStatusCode: 401, providerCode: "unauthenticated" }],
-  ["PERMISSION_DENIED:403", { category: "unauthorized", httpStatusCode: 403, providerCode: "permission_denied" }],
-  ["NOT_FOUND:404", { category: "bad-request", httpStatusCode: 404, providerCode: "not_found" }],
-  ["ALREADY_EXISTS:409", { category: "bad-request", httpStatusCode: 409, providerCode: "already_exists" }],
-  ["ABORTED:409", { category: "bad-request", httpStatusCode: 409, providerCode: "aborted" }],
-  ["RESOURCE_EXHAUSTED:429", { category: "rate-limit", httpStatusCode: 429, providerCode: "resource_exhausted" }],
-  ["UNIMPLEMENTED:501", { category: "unknown", httpStatusCode: 501, providerCode: "unimplemented" }],
-]);
+const API_ERROR_BY_GRPC_STATUS: GrpcApiErrorTable = {
+  INVALID_ARGUMENT: { category: "bad-request", httpStatusCode: 400, providerCode: "invalid_argument" },
+  FAILED_PRECONDITION: { category: "bad-request", httpStatusCode: 400, providerCode: "failed_precondition" },
+  OUT_OF_RANGE: { category: "bad-request", httpStatusCode: 400, providerCode: "out_of_range" },
+  UNAUTHENTICATED: { category: "unauthorized", httpStatusCode: 401, providerCode: "unauthenticated" },
+  PERMISSION_DENIED: { category: "unauthorized", httpStatusCode: 403, providerCode: "permission_denied" },
+  NOT_FOUND: { category: "bad-request", httpStatusCode: 404, providerCode: "not_found" },
+  ALREADY_EXISTS: { category: "bad-request", httpStatusCode: 409, providerCode: "already_exists" },
+  ABORTED: { category: "bad-request", httpStatusCode: 409, providerCode: "aborted" },
+  RESOURCE_EXHAUSTED: { category: "rate-limit", httpStatusCode: 429, providerCode: "resource_exhausted" },
+  UNIMPLEMENTED: { category: "unknown", httpStatusCode: 501, providerCode: "unimplemented" },
+};
 const EXECUTOR_INIT_DESCRIPTOR: NonRetryableApiErrorDescriptor = {
   category: "bad-request",
   httpStatusCode: null,
@@ -229,9 +244,12 @@ export function parseApiErrorNotice(text: string): ApiErrorNotice | null {
   if (parsed === null) return null;
   const grpcMatch = GRPC_API_ERROR_PATTERN.exec(parsed.firstLine);
   if (grpcMatch !== null) {
-    const descriptor = API_ERROR_STATUS_MAP.get(`${grpcMatch[1]}:${grpcMatch[2]}`);
-    if (descriptor !== undefined) {
-      return { message: parsed.message, ...descriptor };
+    const grpcName = grpcMatch[1];
+    if (grpcName !== undefined && Object.hasOwn(API_ERROR_BY_GRPC_STATUS, grpcName)) {
+      const descriptor = API_ERROR_BY_GRPC_STATUS[grpcName as keyof GrpcApiErrorTable];
+      if (descriptor.httpStatusCode === Number(grpcMatch[2])) {
+        return { message: parsed.message, ...descriptor };
+      }
     }
     return null;
   }
