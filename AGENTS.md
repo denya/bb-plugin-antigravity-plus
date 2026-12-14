@@ -136,7 +136,7 @@ resumes, forks, changes accounts, or shuts down.
 | --- | --- | --- |
 | Resume, fork, or auth reload | `host.ts`, `acp-proxy.ts`, `profile-bindings.ts` | Proxy and host contracts, security docs |
 | Tool cards, approvals, or mode | `dialect.ts`, `host.ts`, `subagents.ts` | SDK bridge tests, `docs/FEATURES.md`, `docs/REVIEW.md` |
-| Background tasks, quotas, transient 5xx retries, or compaction | The matching tracker | Tracker tests and outbound order |
+| Background tasks, quotas, transient 5xx/API error notices, or compaction | The matching tracker | Tracker tests and outbound order |
 | Provider settings, usage, or installation | `server.ts`, `maintenance.ts`, `usage.ts` | Release parity, host usage caches keyed on `auth-state.ts`, `docs/FEATURES.md`, `docs/REVIEW.md` |
 | Sidebar error status, built-in coexistence UI, or failure alerts | `thread-error-status.ts`, `builtin-provider.ts`, `app.tsx`, `server.ts` | Error-status and coexistence tests, `npm run build`, `npm run check:release`, `docs/FEATURES.md`, `SECURITY.md` |
 | Native skill roots or `agy` plugin skills | `server.ts`, `agy-plugins.ts`, `host.ts` | `tests/agy-plugins.test.mjs`, `docs/FEATURES.md`, `SECURITY.md` |

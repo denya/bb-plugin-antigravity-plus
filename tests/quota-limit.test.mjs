@@ -5,6 +5,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   createQuotaLimitTracker,
+  parseApiErrorNotice,
   parseQuotaNotice,
   parseTerminalNotice,
   parseUnavailableNotice,
@@ -98,7 +99,57 @@ test('parseUnavailableNotice reads agy transient 5xx notices and ignores 4xx and
   }
 });
 
-test('parseTerminalNotice discriminates quota notices ahead of unavailable notices', () => {
+test('parseApiErrorNotice classifies canonical gRPC 4xx/501 and executor notices and ignores mismatched pairs or prose', () => {
+  const RETRYABLE_CATEGORIES = new Set(['internal', 'overloaded', 'connection-failed', 'stream-disconnected']);
+  const RETRYABLE_5XX_CODES = new Set([500, 502, 503, 504]);
+  for (const [input, category, httpStatusCode, providerCode] of [
+    ['⚠ NOT_FOUND (code 404): Requested entity was not found.', 'bad-request', 404, 'not_found'],
+    ['⚠️ NOT_FOUND (code: 404): Requested entity was not found.\nRequest ID: abc', 'bad-request', 404, 'not_found'],
+    ['⚠ Request failed. (NOT_FOUND (code 404): Requested entity was not found.)', 'bad-request', 404, 'not_found'],
+    ['⚠ INVALID_ARGUMENT (code 400): Request contains an invalid argument.', 'bad-request', 400, 'invalid_argument'],
+    ['⚠ FAILED_PRECONDITION (code 400): User location is not supported.', 'bad-request', 400, 'failed_precondition'],
+    ['⚠ OUT_OF_RANGE (code 400): Offset exceeds buffer length.', 'bad-request', 400, 'out_of_range'],
+    ['⚠ UNAUTHENTICATED (code 401): Invalid credentials.', 'unauthorized', 401, 'unauthenticated'],
+    ['⚠ PERMISSION_DENIED (code 403): Access denied.', 'unauthorized', 403, 'permission_denied'],
+    ['⚠ ALREADY_EXISTS (code 409): Resource already exists.', 'bad-request', 409, 'already_exists'],
+    ['⚠ ABORTED (code 409): Concurrent modification.', 'bad-request', 409, 'aborted'],
+    ['⚠ RESOURCE_EXHAUSTED (code 429): Rate limit exceeded.', 'rate-limit', 429, 'resource_exhausted'],
+    ['⚠ UNIMPLEMENTED (code 501): Method is not implemented.', 'unknown', 501, 'unimplemented'],
+    ['⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found', 'bad-request', null, 'executor_init_failed'],
+  ]) {
+    const parsed = parseApiErrorNotice(input);
+    assert.deepEqual(parsed, {
+      message: input.trim(),
+      category,
+      httpStatusCode,
+      providerCode,
+    }, input);
+    assert.equal(RETRYABLE_CATEGORIES.has(parsed.category), false, `${input}: must never emit a 5xx/overload retry category`);
+    assert.equal(RETRYABLE_5XX_CODES.has(parsed.httpStatusCode), false, `${input}: must never emit a 5xx retry HTTP code`);
+  }
+  for (const ignored of [
+    'NOT_FOUND (code 404): Requested entity was not found.',
+    '⚠ not_found (code 404): lowercase prose.',
+    '⚠ UNAVAILABLE (code 503): No capacity available.',
+    '⚠ INTERNAL (code 500): Internal error.',
+    '⚠ UNAVAILABLE (code 400): bad request.',
+    '⚠ UNAVAILABLE (code 501): not implemented.',
+    '⚠ INTERNAL (code 429): rate limited.',
+    '⚠ NOT_FOUND (code 401): mismatched code.',
+    '⚠ INVALID_ARGUMENT (code 404): mismatched code.',
+    '⚠ Build failed with exit code 404.',
+    '⚠ Local dev server returned HTTP 404 on /health.',
+    '⚠ Warning: request failed.\nUpstream returned NOT_FOUND (code 404).',
+    '⚠ The agent said: failed to construct executor: foo',
+    '⚠ failed to construct executor:   ',
+    `⚠ NOT_FOUND (code 404): ${'x'.repeat(600)}`,
+    '',
+  ]) {
+    assert.equal(parseApiErrorNotice(ignored), null, ignored);
+  }
+});
+
+test('parseTerminalNotice discriminates quota, transient 5xx, and structured API error notices', () => {
   assert.deepEqual(parseTerminalNotice(NOTICE, 1_000), {
     kind: 'quota',
     message: NOTICE.trim(),
@@ -127,12 +178,38 @@ test('parseTerminalNotice discriminates quota notices ahead of unavailable notic
     httpStatusCode: 500,
     providerCode: 'server_error',
   });
+  assert.deepEqual(parseTerminalNotice('⚠ NOT_FOUND (code 404): quota limit config not found.', 1_000), {
+    kind: 'api-error',
+    message: '⚠ NOT_FOUND (code 404): quota limit config not found.',
+    category: 'bad-request',
+    httpStatusCode: 404,
+    providerCode: 'not_found',
+  });
+  assert.deepEqual(parseTerminalNotice('⚠ Individual quota reached. (RESOURCE_EXHAUSTED (code 429))', 1_000), {
+    kind: 'quota',
+    message: '⚠ Individual quota reached. (RESOURCE_EXHAUSTED (code 429))',
+    resetsAtMs: null,
+  });
+  assert.deepEqual(parseTerminalNotice('⚠ RESOURCE_EXHAUSTED (code 429): Rate limit exceeded.', 1_000), {
+    kind: 'api-error',
+    message: '⚠ RESOURCE_EXHAUSTED (code 429): Rate limit exceeded.',
+    category: 'rate-limit',
+    httpStatusCode: 429,
+    providerCode: 'resource_exhausted',
+  });
   assert.deepEqual(parseTerminalNotice('⚠ Individual quota reached.', 1_000), {
     kind: 'quota',
     message: '⚠ Individual quota reached.',
     resetsAtMs: null,
   });
-  assert.equal(parseTerminalNotice('⚠ INVALID_ARGUMENT (code 400): Request contains an invalid argument.', 1_000), null);
+  assert.deepEqual(parseTerminalNotice('⚠ INVALID_ARGUMENT (code 400): Request contains an invalid argument.', 1_000), {
+    kind: 'api-error',
+    message: '⚠ INVALID_ARGUMENT (code 400): Request contains an invalid argument.',
+    category: 'bad-request',
+    httpStatusCode: 400,
+    providerCode: 'invalid_argument',
+  });
+  assert.equal(parseTerminalNotice('⚠ Build failed with exit code 404.', 1_000), null);
 });
 
 const text = value => ({ kind: 'item.textDelta', key: { channel: 'assistant' }, channel: 'agentMessage', text: value });
@@ -289,6 +366,56 @@ test('a turn that ends on a transient 5xx notice fails as internal without touch
   assert.equal(tracker.trackedThreadCount(), 0);
 });
 
+test('a turn that ends on a structured 4xx/501/executor notice fails without touching rateLimits or quota blocks', () => {
+  const tracker = createQuotaLimitTracker({ now: () => 5_000 });
+  const notFound = '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n';
+  const boundaryWithTurnId = { ...boundary, providerTurnId: 'turn-404' };
+  tracker.processDeltas('t', [{ kind: 'turn.open' }, text(notFound.slice(0, 14))]);
+  const out = tracker.processDeltas('t', [text(notFound.slice(14)), close, boundaryWithTurnId]);
+  assert.deepEqual(out.slice(0, 2), [text(notFound.slice(14)), close]);
+  assert.ok(!out.some(delta => delta.kind === 'provider.rateLimits'), 'must not emit rateLimits for 404');
+  assert.deepEqual(out[2], {
+    kind: 'provider.error',
+    message: notFound.trim(),
+    errorInfo: { category: 'bad-request', providerCode: 'not_found', httpStatusCode: 404 },
+    providerTurnId: 'turn-404',
+  });
+  assert.deepEqual(out[3], {
+    ...boundaryWithTurnId,
+    status: 'failed',
+    error: { message: notFound.trim() },
+  });
+  assert.equal(tracker.trackedThreadCount(), 0, 'idle thread holds no state after 404 turn');
+
+  // 404 notice followed by tool work or on an interrupted boundary stays untouched.
+  const followed = [
+    { kind: 'turn.open' },
+    text(notFound),
+    close,
+    { kind: 'item.open', key: { channel: 'tool' }, item: { type: 'commandExecution' } },
+    boundary,
+  ];
+  assert.equal(tracker.processDeltas('t-followed', followed), followed);
+  tracker.processDeltas('t-interrupted', [{ kind: 'turn.open' }, text(notFound), close]);
+  const interrupted = [{ ...boundary, status: 'interrupted' }];
+  assert.equal(tracker.processDeltas('t-interrupted', interrupted), interrupted);
+
+  // Prior quota block stays remembered through a 404 notice and clears on the next normal turn.
+  tracker.processDeltas('t-mixed', [{ kind: 'turn.open' }, text(NOTICE), close, boundary]);
+  assert.equal(tracker.trackedThreadCount(), 1);
+  const notFoundAfterQuota = tracker.processDeltas('t-mixed', [{ kind: 'turn.open' }, text(notFound), close, boundary]);
+  assert.ok(!notFoundAfterQuota.some(delta => delta.kind === 'provider.rateLimits'));
+  assert.deepEqual(notFoundAfterQuota.at(-2).errorInfo, {
+    category: 'bad-request',
+    providerCode: 'not_found',
+    httpStatusCode: 404,
+  });
+  assert.equal(tracker.trackedThreadCount(), 1);
+  const recovered = tracker.processDeltas('t-mixed', [{ kind: 'turn.open' }, text('done'), close, boundary]);
+  assert.equal(recovered.at(-2).rateLimits?.status, 'allowed');
+  assert.equal(tracker.trackedThreadCount(), 0);
+});
+
 test('item.textClose text supersedes streamed agentMessage chunks in both directions', () => {
   const tracker = createQuotaLimitTracker({ now: () => 5_000 });
   const close = { kind: 'item.textClose', key: { channel: 'assistant' }, channel: 'agentMessage' };
@@ -371,7 +498,7 @@ test('the host bridge fails agy quota turns and leaves quota prose alone', { ski
   });
 });
 
-test('the host bridge fails agy transient 503 notices as internal and leaves 4xx and prose alone', { skip: process.platform === 'win32' }, async t => {
+test('the host bridge fails transient 503 and structured 4xx/executor notices and leaves prose alone', { skip: process.platform === 'win32' }, async t => {
   const { root, env } = setupFakeAgy(t, agentFixture);
   const sessionUuid = '4b2f0b5b-7c9c-49e6-9127-79e5e51d7a22';
   await withHost({ ...env, FAKE_ACP_SESSION_ID: sessionUuid }, async ({ call, messages, waitFor }) => {
@@ -411,9 +538,45 @@ test('the host bridge fails agy transient 503 notices as internal and leaves 4xx
     assert.equal(prose.at(-1).kind, 'turn.boundary');
     assert.equal(prose.at(-1).status, 'completed');
 
-    const badRequest = await runTurn('creq_6789abcdef', 'non-retryable-400-test');
-    assert.ok(!badRequest.some(delta => delta.kind === 'provider.error'), JSON.stringify(badRequest));
-    assert.equal(badRequest.at(-1).kind, 'turn.boundary');
-    assert.equal(badRequest.at(-1).status, 'completed');
+    const exitCodeProse = await runTurn('creq_56789abcdf', 'exit-code-404-prose-test');
+    assert.ok(!exitCodeProse.some(delta => delta.kind === 'provider.error'), JSON.stringify(exitCodeProse));
+    assert.equal(exitCodeProse.at(-1).kind, 'turn.boundary');
+    assert.equal(exitCodeProse.at(-1).status, 'completed');
+
+    for (const [clientRequestId, prompt, expectedMessage, expectedErrorInfo] of [
+      [
+        'creq_6789abcdef',
+        'non-retryable-400-test',
+        '⚠ INVALID_ARGUMENT (code 400): Request contains an invalid argument.',
+        { category: 'bad-request', providerCode: 'invalid_argument', httpStatusCode: 400 },
+      ],
+      [
+        'creq_789abcdefg',
+        'not-found-404-test',
+        '⚠ NOT_FOUND (code 404): Requested entity was not found.',
+        { category: 'bad-request', providerCode: 'not_found', httpStatusCode: 404 },
+      ],
+      [
+        'creq_89abcdefgh',
+        'unauthorized-401-test',
+        '⚠ UNAUTHENTICATED (code 401): Invalid credentials.',
+        { category: 'unauthorized', providerCode: 'unauthenticated', httpStatusCode: 401 },
+      ],
+      [
+        'creq_9abcdefghi',
+        'executor-init-error-test',
+        '⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found',
+        { category: 'bad-request', providerCode: 'executor_init_failed', httpStatusCode: null },
+      ],
+    ]) {
+      const apiErr = await runTurn(clientRequestId, prompt);
+      assert.ok(!apiErr.some(delta => delta.kind === 'provider.rateLimits'), `${prompt}: must not emit rateLimits`);
+      assert.deepEqual(apiErr.slice(-2).map(delta => delta.kind), ['provider.error', 'turn.boundary'], prompt);
+      const [errDelta, errEnd] = apiErr.slice(-2);
+      assert.deepEqual(errDelta.errorInfo, expectedErrorInfo, prompt);
+      assert.equal(errDelta.message, expectedMessage, prompt);
+      assert.equal(errEnd.status, 'failed', prompt);
+      assert.equal(errEnd.error?.message, expectedMessage, prompt);
+    }
   });
 });

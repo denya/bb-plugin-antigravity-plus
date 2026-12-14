@@ -2,13 +2,14 @@ import type { ProviderErrorInfo, ProviderRateLimitState } from "@get-bb/plugin-s
 import { BoundedSet } from "./runtime-primitives.ts";
 
 /*
- * What: turns agy's inline quota-reached and transient 5xx server notices into failed turns.
+ * What: turns agy's inline quota-reached, transient 5xx, and structured 4xx/501/executor error
+ * notices into failed turns.
  *
- * Why: when an Antigravity quota runs out or Google's servers return a transient 5xx error
- * mid-turn, agy does not fail the ACP prompt. It streams one ⚠ assistant message and ends
- * the prompt with `end_turn`, so bb records a completed turn and nothing retries it. The
- * shared ACP bridge has no error classification hook, so this module rewrites the bridge's
- * own `thread/delta` output on the host:
+ * Why: when an Antigravity quota runs out or Google's servers return an API error mid-turn,
+ * agy does not fail the ACP prompt. It streams one ⚠ assistant message and ends the prompt
+ * with `end_turn`, so bb records a completed turn, hides the failure from the UI/sidebar/parent
+ * thread, and skips retries. The shared ACP bridge has no error classification hook, so this
+ * module rewrites the bridge's own `thread/delta` output on the host:
  * - Quota notices ("⚠ … quota reached … Resets in 2h53m16s.") rewrite `turn.boundary` into:
  *   1. `provider.rateLimits`, a blocked subscription-window snapshot whose reset is the time
  *      agy reported, so BB's Provider Retry knows when to retry;
@@ -20,18 +21,27 @@ import { BoundedSet } from "./runtime-primitives.ts";
  *      code, so BB's Provider Retry schedules its doubling "Provider unavailable" backoff
  *      starting at 1-2 minutes (up to 4 retries) without touching `provider.rateLimits`;
  *   2. the original boundary with `status: "failed"`.
+ * - Structured non-retryable gRPC 4xx/501 notices (such as "⚠ NOT_FOUND (code 404): …",
+ *   "⚠ INVALID_ARGUMENT (code 400): …", "⚠ UNAUTHENTICATED (code 401): …", or
+ *   "⚠ failed to construct executor: …") rewrite `turn.boundary` into:
+ *   1. `provider.error` with a non-retryable `errorInfo` (`bad-request`, `unauthorized`,
+ *      `unknown`, or `rate-limit` for 429 without a quota snapshot) so BB surfaces the failure
+ *      in chat, the sidebar, and parent notifications while Provider Retry declines automatic
+ *      retries without touching `provider.rateLimits`;
+ *   2. the original boundary with `status: "failed"`.
  *
  * Gotchas:
  * - Only the turn's LAST assistant message counts, and only when it starts with agy's ⚠
- *   marker and matches a quota or transient 5xx notice on its first line. Agent prose, 4xx
- *   notices (such as 400 INVALID_ARGUMENT or 404 NOT_FOUND), or a notice followed by more
- *   work (any other item opening or closing, including a tool call that arrives already
- *   closed) leaves the turn untouched.
+ *   marker and matches a quota, transient 5xx, or canonical gRPC/executor error notice on its
+ *   first line. Agent prose, exit-code lines, mismatched gRPC/status pairs, or a notice
+ *   followed by more work (any other item opening or closing, including a tool call that
+ *   arrives already closed) leaves the turn untouched.
  * - Per-turn state exists only while an assistant message is the latest thing in the turn;
  *   the boundary and session end drop it, so idle threads hold no memory. Only a thread whose
  *   last turn was quota-blocked stays remembered, until its next normal turn or `forgetThread`.
- * - A transient 5xx notice does not touch `provider.rateLimits` or clear an existing quota
- *   block entry; the next normal turn still publishes an allowed snapshot.
+ * - Transient 5xx and structured non-retryable notices do not touch `provider.rateLimits` or
+ *   clear an existing quota block entry; the next normal turn still publishes an allowed
+ *   snapshot.
  * - A quota notice without a parsable "Resets in" still fails the turn as a rate limit, with
  *   an unknown reset; Provider Retry then records "not-resettable" instead of guessing.
  */
@@ -45,6 +55,42 @@ export type UnavailableProviderCode =
   | "bad_gateway"
   | "service_unavailable"
   | "deadline_exceeded";
+
+/**
+ * Compile-time separation of non-retryable API errors from retryable 5xx/internal categories:
+ * TypeScript rejects any accidental 500/502/503/504 or "internal"/"overloaded" entry here.
+ */
+export type NonRetryableApiErrorDescriptor =
+  | {
+      readonly category: "bad-request";
+      readonly httpStatusCode: 400 | 404 | 409 | null;
+      readonly providerCode:
+        | "invalid_argument"
+        | "failed_precondition"
+        | "out_of_range"
+        | "not_found"
+        | "already_exists"
+        | "aborted"
+        | "executor_init_failed";
+    }
+  | {
+      readonly category: "unauthorized";
+      readonly httpStatusCode: 401 | 403;
+      readonly providerCode: "unauthenticated" | "permission_denied";
+    }
+  | {
+      readonly category: "unknown";
+      readonly httpStatusCode: 501;
+      readonly providerCode: "unimplemented";
+    };
+
+export type ApiErrorDescriptor =
+  | NonRetryableApiErrorDescriptor
+  | {
+      readonly category: "rate-limit";
+      readonly httpStatusCode: 429;
+      readonly providerCode: "resource_exhausted";
+    };
 
 const QUOTA_WINDOW_KEY = "antigravity-quota";
 const QUOTA_WINDOW_LABEL = "Antigravity quota";
@@ -61,6 +107,9 @@ const SERVER_UNAVAILABLE_CUE_PATTERN =
   /\b(?:our\s+servers\b|high\s+traffic|no\s+capacity|service\s+(?:is\s+)?(?:currently\s+|temporarily\s+)?unavailable|internal\s+server\s+error|bad\s+gateway|gateway\s+timeout)\b/i;
 const HTTP_UNAVAILABLE_CODE_PATTERN =
   /(?<!\bexit(?:ed\s+with)?\s+)\b(?:status\s+code|code|http(?:\/[\d.]+)?|status)\s*[:=]?\s*(500|502|503|504)\b/i;
+const GRPC_API_ERROR_PATTERN =
+  /\b(INVALID_ARGUMENT|FAILED_PRECONDITION|OUT_OF_RANGE|UNAUTHENTICATED|PERMISSION_DENIED|NOT_FOUND|ALREADY_EXISTS|ABORTED|RESOURCE_EXHAUSTED|UNIMPLEMENTED)\s*\(\s*code\s*:?\s*(\d{3})\s*\)/;
+const EXECUTOR_INIT_ERROR_PATTERN = /^⚠️?\s*failed to construct executor:\s*\S/;
 const UNAVAILABLE_STATUS_MAP = new Map<string, {
   readonly httpStatusCode: UnavailableHttpStatusCode;
   readonly providerCode: UnavailableProviderCode;
@@ -70,6 +119,23 @@ const UNAVAILABLE_STATUS_MAP = new Map<string, {
   ["503", { httpStatusCode: 503, providerCode: "service_unavailable" }],
   ["504", { httpStatusCode: 504, providerCode: "deadline_exceeded" }],
 ]);
+const API_ERROR_STATUS_MAP = new Map<string, ApiErrorDescriptor>([
+  ["INVALID_ARGUMENT:400", { category: "bad-request", httpStatusCode: 400, providerCode: "invalid_argument" }],
+  ["FAILED_PRECONDITION:400", { category: "bad-request", httpStatusCode: 400, providerCode: "failed_precondition" }],
+  ["OUT_OF_RANGE:400", { category: "bad-request", httpStatusCode: 400, providerCode: "out_of_range" }],
+  ["UNAUTHENTICATED:401", { category: "unauthorized", httpStatusCode: 401, providerCode: "unauthenticated" }],
+  ["PERMISSION_DENIED:403", { category: "unauthorized", httpStatusCode: 403, providerCode: "permission_denied" }],
+  ["NOT_FOUND:404", { category: "bad-request", httpStatusCode: 404, providerCode: "not_found" }],
+  ["ALREADY_EXISTS:409", { category: "bad-request", httpStatusCode: 409, providerCode: "already_exists" }],
+  ["ABORTED:409", { category: "bad-request", httpStatusCode: 409, providerCode: "aborted" }],
+  ["RESOURCE_EXHAUSTED:429", { category: "rate-limit", httpStatusCode: 429, providerCode: "resource_exhausted" }],
+  ["UNIMPLEMENTED:501", { category: "unknown", httpStatusCode: 501, providerCode: "unimplemented" }],
+]);
+const EXECUTOR_INIT_DESCRIPTOR: NonRetryableApiErrorDescriptor = {
+  category: "bad-request",
+  httpStatusCode: null,
+  providerCode: "executor_init_failed",
+};
 const UNIT_MS: Record<string, number> = { d: 86_400_000, h: 3_600_000, m: 60_000, s: 1_000 };
 const MAX_RESET_DURATION_MS = 365 * 86_400_000;
 const MAX_BLOCKED_THREADS = 512;
@@ -85,9 +151,28 @@ export interface UnavailableNotice {
   providerCode: UnavailableProviderCode;
 }
 
+export type ApiErrorNotice = { message: string } & ApiErrorDescriptor;
+
 export type TerminalNotice =
   | ({ kind: "quota" } & QuotaNotice)
-  | ({ kind: "unavailable" } & UnavailableNotice);
+  | ({ kind: "unavailable" } & UnavailableNotice)
+  | ({ kind: "api-error" } & ApiErrorNotice);
+
+function warningNoticeFirstLine(text: string): { message: string; firstLine: string } | null {
+  const message = text.trim();
+  if (
+    message.length === 0 ||
+    message.length > MAX_NOTICE_LENGTH ||
+    !LEADING_WARNING_PATTERN.test(message)
+  ) {
+    return null;
+  }
+  const firstLineEnd = message.indexOf("\n");
+  return {
+    message,
+    firstLine: firstLineEnd === -1 ? message : message.slice(0, firstLineEnd),
+  };
+}
 
 /** agy's quota notice in an assistant message, or null when the message is anything else. */
 export function parseQuotaNotice(text: string, nowMs: number): QuotaNotice | null {
@@ -121,38 +206,51 @@ export function parseQuotaNotice(text: string, nowMs: number): QuotaNotice | nul
 
 /** agy's transient 500/502/503/504 server notice in an assistant message, or null otherwise. */
 export function parseUnavailableNotice(text: string): UnavailableNotice | null {
-  const message = text.trim();
-  if (
-    message.length === 0 ||
-    message.length > MAX_NOTICE_LENGTH ||
-    !LEADING_WARNING_PATTERN.test(message)
-  ) {
-    return null;
-  }
-  const firstLineEnd = message.indexOf("\n");
-  const firstLine = firstLineEnd === -1 ? message : message.slice(0, firstLineEnd);
-  const codeText = GRPC_UNAVAILABLE_PATTERN.exec(firstLine)?.[1] ?? (
-    SERVER_UNAVAILABLE_CUE_PATTERN.test(firstLine)
-      ? HTTP_UNAVAILABLE_CODE_PATTERN.exec(firstLine)?.[1]
+  const parsed = warningNoticeFirstLine(text);
+  if (parsed === null) return null;
+  const codeText = GRPC_UNAVAILABLE_PATTERN.exec(parsed.firstLine)?.[1] ?? (
+    SERVER_UNAVAILABLE_CUE_PATTERN.test(parsed.firstLine)
+      ? HTTP_UNAVAILABLE_CODE_PATTERN.exec(parsed.firstLine)?.[1]
       : undefined
   );
   if (codeText === undefined) return null;
   const status = UNAVAILABLE_STATUS_MAP.get(codeText);
   if (status === undefined) return null;
   return {
-    message,
+    message: parsed.message,
     httpStatusCode: status.httpStatusCode,
     providerCode: status.providerCode,
   };
 }
 
-/** Classifies an assistant message as an agy quota or transient 5xx notice, or null. */
+/** agy's structured non-retryable gRPC 4xx/501 or executor-init notice, or null otherwise. */
+export function parseApiErrorNotice(text: string): ApiErrorNotice | null {
+  const parsed = warningNoticeFirstLine(text);
+  if (parsed === null) return null;
+  const grpcMatch = GRPC_API_ERROR_PATTERN.exec(parsed.firstLine);
+  if (grpcMatch !== null) {
+    const descriptor = API_ERROR_STATUS_MAP.get(`${grpcMatch[1]}:${grpcMatch[2]}`);
+    if (descriptor !== undefined) {
+      return { message: parsed.message, ...descriptor };
+    }
+    return null;
+  }
+  if (EXECUTOR_INIT_ERROR_PATTERN.test(parsed.firstLine)) {
+    return { message: parsed.message, ...EXECUTOR_INIT_DESCRIPTOR };
+  }
+  return null;
+}
+
+/** Classifies an assistant message as an agy quota, transient 5xx, or structured API error notice. */
 export function parseTerminalNotice(text: string, nowMs: number): TerminalNotice | null {
   const quota = parseQuotaNotice(text, nowMs);
   if (quota !== null && quota.resetsAtMs !== null) return { kind: "quota", ...quota };
   const unavailable = parseUnavailableNotice(text);
   if (unavailable !== null) return { kind: "unavailable", ...unavailable };
+  const apiError = parseApiErrorNotice(text);
+  if (apiError !== null && apiError.category !== "rate-limit") return { kind: "api-error", ...apiError };
   if (quota !== null) return { kind: "quota", ...quota };
+  if (apiError !== null) return { kind: "api-error", ...apiError };
   return null;
 }
 
@@ -167,6 +265,12 @@ function providerErrorInfo(notice: TerminalNotice): ProviderErrorInfo {
     case "unavailable":
       return {
         category: "internal",
+        providerCode: notice.providerCode,
+        httpStatusCode: notice.httpStatusCode,
+      };
+    case "api-error":
+      return {
+        category: notice.category,
         providerCode: notice.providerCode,
         httpStatusCode: notice.httpStatusCode,
       };
@@ -290,6 +394,7 @@ export function createQuotaLimitTracker(options: { now?: () => number } = {}) {
               failedBoundary,
             ];
           case "unavailable":
+          case "api-error":
             return [errorDelta, failedBoundary];
           default: {
             const _exhaustive: never = notice;

@@ -62,7 +62,11 @@ createInterface({ input: process.stdin }).on('line', line => {
       promptText.includes('quota-prose-test') ||
       promptText.includes('unavailable-503-test') ||
       promptText.includes('unavailable-prose-test') ||
-      promptText.includes('non-retryable-400-test')
+      promptText.includes('non-retryable-400-test') ||
+      promptText.includes('not-found-404-test') ||
+      promptText.includes('unauthorized-401-test') ||
+      promptText.includes('executor-init-error-test') ||
+      promptText.includes('exit-code-404-prose-test')
     ) {
       let notice = '\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h53m16s.\n';
       if (promptText.includes('quota-prose-test')) {
@@ -73,6 +77,14 @@ createInterface({ input: process.stdin }).on('line', line => {
         notice = 'Our servers are experiencing high traffic right now, please try again in a minute. (UNAVAILABLE (code 503): No capacity available for model gemini-4-neon-xhigh on the server)';
       } else if (promptText.includes('non-retryable-400-test')) {
         notice = '\n⚠ INVALID_ARGUMENT (code 400): Request contains an invalid argument.\n';
+      } else if (promptText.includes('not-found-404-test')) {
+        notice = '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n';
+      } else if (promptText.includes('unauthorized-401-test')) {
+        notice = '\n⚠ UNAUTHENTICATED (code 401): Invalid credentials.\n';
+      } else if (promptText.includes('executor-init-error-test')) {
+        notice = '\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found\n';
+      } else if (promptText.includes('exit-code-404-prose-test')) {
+        notice = '\n⚠ Build failed with exit code 404.\n';
       }
       for (const text of [notice.slice(0, 12), notice.slice(12)]) {
         send({
