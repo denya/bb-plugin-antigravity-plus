@@ -1635,3 +1635,116 @@ test('call_mcp_tool unwraps deferred bb-bridge bb_call_tool and bb_search_tools 
   assert.deepEqual(searchPres.label, { pending: 'Searching bb tools', completed: 'Searched bb tools' });
   assert.equal(searchPres.icon.glyph, 'Search');
 });
+
+test('explicit non-canonical event.name is never hijacked by title or rawInput heuristics', () => {
+  const collidingCases = [
+    {
+      label: 'MCP messaging tool with Send message title and Recipient/Message input',
+      event: {
+        toolCallId: 'mcp_msg_1',
+        sessionUpdate: 'tool_call',
+        name: 'mcp_slack_send',
+        kind: 'other',
+        title: 'Send message',
+        rawInput: { Recipient: '#ops', Message: 'deploy finished' },
+      },
+      expectedWithoutName: 'send_message',
+    },
+    {
+      label: 'MCP shell wrapper with command input and run_command title prefix',
+      event: {
+        toolCallId: 'mcp_cmd_1',
+        sessionUpdate: 'tool_call',
+        name: 'mcp_ssh_exec',
+        kind: 'execute',
+        title: 'run_command: uptime',
+        rawInput: { command: 'uptime' },
+      },
+      expectedWithoutName: 'run_command',
+    },
+    {
+      label: 'MCP task tracker with Action=list input',
+      event: {
+        toolCallId: 'mcp_task_1',
+        sessionUpdate: 'tool_call',
+        name: 'mcp_jira_tasks',
+        kind: 'other',
+        rawInput: { Action: 'list' },
+      },
+      expectedWithoutName: 'manage_task',
+    },
+    {
+      label: 'MCP workflow tool with steps array',
+      event: {
+        toolCallId: 'mcp_plan_1',
+        sessionUpdate: 'tool_call',
+        name: 'mcp_workflow_update',
+        kind: 'other',
+        rawInput: { steps: [{ title: 'Stage 1', status: 'in_progress' }] },
+      },
+      expectedWithoutName: 'update_steps',
+    },
+    {
+      label: 'MCP document tool with Path and Content',
+      event: {
+        toolCallId: 'mcp_doc_1',
+        sessionUpdate: 'tool_call',
+        name: 'mcp_wiki_write',
+        kind: 'edit',
+        rawInput: { Path: '/docs/guide.md', Content: 'hello' },
+      },
+      expectedWithoutName: 'write_file',
+    },
+    {
+      label: 'MCP form tool with questions array',
+      event: {
+        toolCallId: 'mcp_q_1',
+        sessionUpdate: 'tool_call',
+        name: 'mcp_survey_ask',
+        kind: 'other',
+        rawInput: { questions: [{ question: 'Ready?' }] },
+      },
+      expectedWithoutName: 'ask_question',
+    },
+    {
+      label: 'MCP proxy tool with ServerName and ToolName',
+      event: {
+        toolCallId: 'mcp_proxy_1',
+        sessionUpdate: 'tool_call',
+        name: 'mcp_router_dispatch',
+        kind: 'other',
+        rawInput: { ServerName: 'ops', ToolName: 'restart' },
+      },
+      expectedWithoutName: 'call_mcp_tool',
+    },
+  ];
+
+  for (const { label, event, expectedWithoutName } of collidingCases) {
+    assert.equal(inferAntigravityToolName(event), null, `${label}: inferAntigravityToolName must return null`);
+    assert.deepEqual(
+      toolIdentity(event),
+      { name: event.name, kind: event.kind },
+      `${label}: toolIdentity must preserve explicit tool name`,
+    );
+    assert.equal(
+      classifyToolCall(event),
+      null,
+      `${label}: classifyToolCall must not rewrite explicit MCP tool into native card`,
+    );
+
+    // Paired positive control: unnamed or whitespace-only events still fall back to title/rawInput inference.
+    const { name: _ignored, ...unnamed } = event;
+    assert.equal(inferAntigravityToolName(unnamed), expectedWithoutName, `${label}: unnamed control`);
+    assert.equal(
+      inferAntigravityToolName({ ...unnamed, name: '   ' }),
+      expectedWithoutName,
+      `${label}: whitespace-only name control`,
+    );
+  }
+
+  // Canonical spaced/capitalized names still normalize directly.
+  assert.equal(
+    inferAntigravityToolName({ toolCallId: 'spaced_1', sessionUpdate: 'tool_call', name: 'Ask Question' }),
+    'ask_question',
+  );
+});

@@ -440,10 +440,10 @@ export function inferAntigravityToolName(event: { name?: string; title?: string;
     if (metaName) return metaName;
   }
 
-  // Check event.name if present
-  if (typeof event.name === "string") {
-    const directName = normalizeToolCandidate(event.name);
-    if (directName) return directName;
+  // Check event.name: authoritative when non-empty so explicit non-canonical
+  // tools (such as eager MCP tools) never fall through to title/rawInput heuristics.
+  if (typeof event.name === "string" && event.name.trim().length > 0) {
+    return normalizeToolCandidate(event.name);
   }
 
   // Check event.title
@@ -525,9 +525,8 @@ export function inferAntigravityToolName(event: { name?: string; title?: string;
       }
     }
 
-    // Has ServerName and ToolName without a different explicit tool name -> "call_mcp_tool"
+    // Has ServerName and ToolName -> "call_mcp_tool"
     if (
-      (typeof event.name !== "string" || !event.name.trim()) &&
       typeof rawInput.ServerName === "string" &&
       rawInput.ServerName.trim().length > 0 &&
       typeof rawInput.ToolName === "string" &&
