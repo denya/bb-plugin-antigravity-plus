@@ -91,6 +91,12 @@ test('parseUnavailableNotice reads agy transient 5xx notices and ignores 4xx and
     '⚠ Service unavailable: port 5000 failed.',
     '⚠ Service unavailable (code 5030).',
     '⚠ Warning: request failed.\nUpstream returned UNAVAILABLE (code 503).',
+    '⚠ I got a UNAVAILABLE (code 503) error in curl.',
+    '⚠️ Note: the API returned INTERNAL (code 500) so I skipped the deploy; everything else is done.',
+    '⚠ Done. Fixed the 503 handler: previously returned UNAVAILABLE (code 503) for valid ids.',
+    '⚠ INVALID_ARGUMENT (code 400): upstream service is unavailable (HTTP 503)',
+    '⚠ FAILED_PRECONDITION (code 400): backend returned (UNAVAILABLE (code 503): down)',
+    '⚠ failed to construct executor: upstream service is unavailable (HTTP 503)',
     'Our servers are experiencing high traffic right now, please try again in a minute. (UNAVAILABLE (code 503): No capacity available for model gemini-4-neon-xhigh on the server)',
     `⚠ UNAVAILABLE (code 503): ${'x'.repeat(600)}`,
     '',
@@ -131,6 +137,7 @@ test('parseApiErrorNotice classifies canonical gRPC 4xx/501 and executor notices
     'NOT_FOUND (code 404): Requested entity was not found.',
     '⚠ not_found (code 404): lowercase prose.',
     '⚠ UNAVAILABLE (code 503): No capacity available.',
+    '⚠ UNAVAILABLE (code 503): upstream returned (NOT_FOUND (code 404): missing)',
     '⚠ INTERNAL (code 500): Internal error.',
     '⚠ UNAVAILABLE (code 400): bad request.',
     '⚠ UNAVAILABLE (code 501): not implemented.',
@@ -212,6 +219,47 @@ test('parseTerminalNotice discriminates quota, transient 5xx, and structured API
     httpStatusCode: 400,
     providerCode: 'invalid_argument',
   });
+  assert.deepEqual(parseTerminalNotice('⚠ INVALID_ARGUMENT (code 400): upstream service is unavailable (HTTP 503)', 1_000), {
+    kind: 'api-error',
+    message: '⚠ INVALID_ARGUMENT (code 400): upstream service is unavailable (HTTP 503)',
+    category: 'bad-request',
+    httpStatusCode: 400,
+    providerCode: 'invalid_argument',
+  });
+  assert.deepEqual(parseTerminalNotice('⚠ FAILED_PRECONDITION (code 400): backend returned UNAVAILABLE (code 503)', 1_000), {
+    kind: 'api-error',
+    message: '⚠ FAILED_PRECONDITION (code 400): backend returned UNAVAILABLE (code 503)',
+    category: 'bad-request',
+    httpStatusCode: 400,
+    providerCode: 'failed_precondition',
+  });
+  assert.deepEqual(parseTerminalNotice('⚠ FAILED_PRECONDITION (code 400): backend returned (UNAVAILABLE (code 503): down)', 1_000), {
+    kind: 'api-error',
+    message: '⚠ FAILED_PRECONDITION (code 400): backend returned (UNAVAILABLE (code 503): down)',
+    category: 'bad-request',
+    httpStatusCode: 400,
+    providerCode: 'failed_precondition',
+  });
+  assert.deepEqual(parseTerminalNotice('⚠ NOT_FOUND (code 404): quota limit resets in 1h', 1_000), {
+    kind: 'api-error',
+    message: '⚠ NOT_FOUND (code 404): quota limit resets in 1h',
+    category: 'bad-request',
+    httpStatusCode: 404,
+    providerCode: 'not_found',
+  });
+  assert.deepEqual(parseTerminalNotice('⚠ UNAVAILABLE (code 503): upstream returned (NOT_FOUND (code 404): missing)', 1_000), {
+    kind: 'unavailable',
+    message: '⚠ UNAVAILABLE (code 503): upstream returned (NOT_FOUND (code 404): missing)',
+    httpStatusCode: 503,
+    providerCode: 'service_unavailable',
+  });
+  assert.deepEqual(parseTerminalNotice('⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 1h.', 1_000), {
+    kind: 'quota',
+    message: '⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 1h.',
+    resetsAtMs: 1_000 + 3_600_000,
+  });
+  assert.equal(parseTerminalNotice('⚠ I got a UNAVAILABLE (code 503) error in curl.', 1_000), null);
+  assert.equal(parseTerminalNotice('⚠️ Note: the API returned INTERNAL (code 500) so I skipped the deploy; everything else is done.', 1_000), null);
   assert.equal(parseTerminalNotice('⚠ Build failed with exit code 404.', 1_000), null);
 });
 

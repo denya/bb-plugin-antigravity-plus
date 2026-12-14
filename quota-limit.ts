@@ -116,15 +116,23 @@ const NOTICE_PATTERN = /^⚠️?\s*[^\n]*\bquota\b/i;
 const QUOTA_EXHAUSTION_PATTERN = /\b(?:reached|exceeded|exhausted|limit|depleted|out\s+of\s+quota|ran\s+out)\b/i;
 const RESETS_IN_PATTERN = /\bresets?\s+in\s+((?:\d+\s*(?:d|h|m|s)(?![a-z])(?:\s+(?=\d))?)+)(?!\s*\d)/i;
 const DURATION_PART_PATTERN = /(\d+)\s*(d|h|m|s)(?![a-z])/gi;
-const GRPC_UNAVAILABLE_PATTERN =
-  /\b(?:UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED|SERVICE_UNAVAILABLE|BAD_GATEWAY|GATEWAY_TIMEOUT|UNKNOWN)\s*\(\s*code\s*:?\s*(500|502|503|504)\s*\)/;
+const GRPC_TUPLE_CORE = String.raw`([A-Z][A-Z0-9_]+)\s*\(\s*code\s*:?\s*(\d{3})\s*\)`;
+const LEADING_GRPC_PATTERN = new RegExp(`^⚠️?\\s*${GRPC_TUPLE_CORE}(?::|\\s*$)`);
+const WRAPPED_GRPC_PATTERN = new RegExp(`\\(\\s*${GRPC_TUPLE_CORE}(?::|\\s*$|\\s*\\))`, "g");
 const SERVER_UNAVAILABLE_CUE_PATTERN =
   /\b(?:our\s+servers\b|high\s+traffic|no\s+capacity|service\s+(?:is\s+)?(?:currently\s+|temporarily\s+)?unavailable|internal\s+server\s+error|bad\s+gateway|gateway\s+timeout)\b/i;
 const HTTP_UNAVAILABLE_CODE_PATTERN =
   /(?<!\bexit(?:ed\s+with)?\s+)\b(?:status\s+code|code|http(?:\/[\d.]+)?|status)\s*[:=]?\s*(500|502|503|504)\b/i;
-const GRPC_API_ERROR_PATTERN =
-  /(?:^⚠️?\s*|\()\b(INVALID_ARGUMENT|FAILED_PRECONDITION|OUT_OF_RANGE|UNAUTHENTICATED|PERMISSION_DENIED|NOT_FOUND|ALREADY_EXISTS|ABORTED|RESOURCE_EXHAUSTED|UNIMPLEMENTED)\s*\(\s*code\s*:?\s*(\d{3})\s*\)(?::|\s*$|\s*\))/;
 const EXECUTOR_INIT_ERROR_PATTERN = /^⚠️?\s*failed to construct executor:\s*\S/;
+const UNAVAILABLE_GRPC_STATUSES: ReadonlySet<string> = new Set([
+  "UNAVAILABLE",
+  "INTERNAL",
+  "DEADLINE_EXCEEDED",
+  "SERVICE_UNAVAILABLE",
+  "BAD_GATEWAY",
+  "GATEWAY_TIMEOUT",
+  "UNKNOWN",
+]);
 const UNAVAILABLE_STATUS_MAP = new Map<string, {
   readonly httpStatusCode: UnavailableHttpStatusCode;
   readonly providerCode: UnavailableProviderCode;
@@ -173,7 +181,16 @@ export type TerminalNotice =
   | ({ kind: "unavailable" } & UnavailableNotice)
   | ({ kind: "api-error" } & ApiErrorNotice);
 
-function warningNoticeFirstLine(text: string): { message: string; firstLine: string } | null {
+interface WarningFirstLine {
+  readonly message: string;
+  readonly firstLine: string;
+}
+
+type ClassifiedGrpcNotice =
+  | { readonly kind: "unavailable"; readonly notice: UnavailableNotice }
+  | { readonly kind: "api-error"; readonly notice: ApiErrorNotice };
+
+function warningNoticeFirstLine(text: string): WarningFirstLine | null {
   const message = text.trim();
   if (
     message.length === 0 ||
@@ -187,6 +204,79 @@ function warningNoticeFirstLine(text: string): { message: string; firstLine: str
     message,
     firstLine: firstLineEnd === -1 ? message : message.slice(0, firstLineEnd),
   };
+}
+
+function classifyGrpcTuple(grpcName: string, codeText: string, message: string): ClassifiedGrpcNotice | null {
+  if (UNAVAILABLE_GRPC_STATUSES.has(grpcName)) {
+    const status = UNAVAILABLE_STATUS_MAP.get(codeText);
+    if (status === undefined) return null;
+    return {
+      kind: "unavailable",
+      notice: {
+        message,
+        httpStatusCode: status.httpStatusCode,
+        providerCode: status.providerCode,
+      },
+    };
+  }
+  if (Object.hasOwn(API_ERROR_BY_GRPC_STATUS, grpcName)) {
+    const descriptor = API_ERROR_BY_GRPC_STATUS[grpcName as keyof GrpcApiErrorTable];
+    if (descriptor.httpStatusCode === Number(codeText)) {
+      return {
+        kind: "api-error",
+        notice: { message, ...descriptor },
+      };
+    }
+  }
+  return null;
+}
+
+function parseLeadingStructuredNotice(parsed: WarningFirstLine): ClassifiedGrpcNotice | null {
+  const grpcMatch = LEADING_GRPC_PATTERN.exec(parsed.firstLine);
+  if (grpcMatch !== null) {
+    const grpcName = grpcMatch[1];
+    const codeText = grpcMatch[2];
+    return grpcName !== undefined && codeText !== undefined
+      ? classifyGrpcTuple(grpcName, codeText, parsed.message)
+      : null;
+  }
+  if (EXECUTOR_INIT_ERROR_PATTERN.test(parsed.firstLine)) {
+    return {
+      kind: "api-error",
+      notice: { message: parsed.message, ...EXECUTOR_INIT_DESCRIPTOR },
+    };
+  }
+  return null;
+}
+
+function parseWrappedGrpcNotice(parsed: WarningFirstLine): ClassifiedGrpcNotice | null {
+  for (const match of parsed.firstLine.matchAll(WRAPPED_GRPC_PATTERN)) {
+    const grpcName = match[1];
+    const codeText = match[2];
+    if (grpcName === undefined || codeText === undefined) continue;
+    const classified = classifyGrpcTuple(grpcName, codeText, parsed.message);
+    if (classified !== null) return classified;
+  }
+  return null;
+}
+
+function parseHeuristicUnavailableNotice(parsed: WarningFirstLine): UnavailableNotice | null {
+  if (!SERVER_UNAVAILABLE_CUE_PATTERN.test(parsed.firstLine)) return null;
+  const codeText = HTTP_UNAVAILABLE_CODE_PATTERN.exec(parsed.firstLine)?.[1];
+  if (codeText === undefined) return null;
+  const status = UNAVAILABLE_STATUS_MAP.get(codeText);
+  if (status === undefined) return null;
+  return {
+    message: parsed.message,
+    httpStatusCode: status.httpStatusCode,
+    providerCode: status.providerCode,
+  };
+}
+
+function toTerminalNotice(classified: ClassifiedGrpcNotice): TerminalNotice {
+  return classified.kind === "unavailable"
+    ? { kind: "unavailable", ...classified.notice }
+    : { kind: "api-error", ...classified.notice };
 }
 
 /** agy's quota notice in an assistant message, or null when the message is anything else. */
@@ -223,52 +313,47 @@ export function parseQuotaNotice(text: string, nowMs: number): QuotaNotice | nul
 export function parseUnavailableNotice(text: string): UnavailableNotice | null {
   const parsed = warningNoticeFirstLine(text);
   if (parsed === null) return null;
-  const codeText = GRPC_UNAVAILABLE_PATTERN.exec(parsed.firstLine)?.[1] ?? (
-    SERVER_UNAVAILABLE_CUE_PATTERN.test(parsed.firstLine)
-      ? HTTP_UNAVAILABLE_CODE_PATTERN.exec(parsed.firstLine)?.[1]
-      : undefined
-  );
-  if (codeText === undefined) return null;
-  const status = UNAVAILABLE_STATUS_MAP.get(codeText);
-  if (status === undefined) return null;
-  return {
-    message: parsed.message,
-    httpStatusCode: status.httpStatusCode,
-    providerCode: status.providerCode,
-  };
+  const leading = parseLeadingStructuredNotice(parsed);
+  if (leading !== null) return leading.kind === "unavailable" ? leading.notice : null;
+  const wrapped = parseWrappedGrpcNotice(parsed);
+  if (wrapped !== null) return wrapped.kind === "unavailable" ? wrapped.notice : null;
+  return parseHeuristicUnavailableNotice(parsed);
 }
 
 /** agy's structured non-retryable gRPC 4xx/501 or executor-init notice, or null otherwise. */
 export function parseApiErrorNotice(text: string): ApiErrorNotice | null {
   const parsed = warningNoticeFirstLine(text);
   if (parsed === null) return null;
-  const grpcMatch = GRPC_API_ERROR_PATTERN.exec(parsed.firstLine);
-  if (grpcMatch !== null) {
-    const grpcName = grpcMatch[1];
-    if (grpcName !== undefined && Object.hasOwn(API_ERROR_BY_GRPC_STATUS, grpcName)) {
-      const descriptor = API_ERROR_BY_GRPC_STATUS[grpcName as keyof GrpcApiErrorTable];
-      if (descriptor.httpStatusCode === Number(grpcMatch[2])) {
-        return { message: parsed.message, ...descriptor };
-      }
-    }
-    return null;
-  }
-  if (EXECUTOR_INIT_ERROR_PATTERN.test(parsed.firstLine)) {
-    return { message: parsed.message, ...EXECUTOR_INIT_DESCRIPTOR };
-  }
+  const leading = parseLeadingStructuredNotice(parsed);
+  if (leading !== null) return leading.kind === "api-error" ? leading.notice : null;
+  const wrapped = parseWrappedGrpcNotice(parsed);
+  if (wrapped !== null) return wrapped.kind === "api-error" ? wrapped.notice : null;
   return null;
 }
 
 /** Classifies an assistant message as an agy quota, transient 5xx, or structured API error notice. */
 export function parseTerminalNotice(text: string, nowMs: number): TerminalNotice | null {
+  const parsed = warningNoticeFirstLine(text);
+  if (parsed === null) return null;
   const quota = parseQuotaNotice(text, nowMs);
+  const leading = parseLeadingStructuredNotice(parsed);
+  if (leading !== null) {
+    if (leading.kind === "api-error" && leading.notice.category === "rate-limit" && quota !== null) {
+      return { kind: "quota", ...quota };
+    }
+    return toTerminalNotice(leading);
+  }
   if (quota !== null && quota.resetsAtMs !== null) return { kind: "quota", ...quota };
-  const unavailable = parseUnavailableNotice(text);
-  if (unavailable !== null) return { kind: "unavailable", ...unavailable };
-  const apiError = parseApiErrorNotice(text);
-  if (apiError !== null && apiError.category !== "rate-limit") return { kind: "api-error", ...apiError };
+  const wrapped = parseWrappedGrpcNotice(parsed);
+  if (wrapped !== null) {
+    if (wrapped.kind === "api-error" && wrapped.notice.category === "rate-limit" && quota !== null) {
+      return { kind: "quota", ...quota };
+    }
+    return toTerminalNotice(wrapped);
+  }
+  const heuristicUnavailable = parseHeuristicUnavailableNotice(parsed);
+  if (heuristicUnavailable !== null) return { kind: "unavailable", ...heuristicUnavailable };
   if (quota !== null) return { kind: "quota", ...quota };
-  if (apiError !== null) return { kind: "api-error", ...apiError };
   return null;
 }
 
