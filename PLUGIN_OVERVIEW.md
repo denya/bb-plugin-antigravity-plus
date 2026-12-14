@@ -16,7 +16,7 @@ Antigravity Provider + closes those gaps on your existing `agy` login, with no e
 
 ## Keep threads, commands, and accounts intact
 
-- **Fork, compact, and switch accounts.** Tip-fork threads, verify `/compact`, show auto-compaction cards, refresh instructions on resume and fork, and reload workers on `agy acp --login` (or `bb antigravity-plus reload-auth`).
+- **Fork, compact, and switch accounts.** Tip-fork threads, verify `/compact`, show auto-compaction cards, sync workspace moves, refresh instructions on resume/fork, and reload on `agy acp --login` (or `bb antigravity-plus reload-auth`).
 - **Trust what commands are doing.** Show command summaries, **Outside of sandbox** badges, sandbox-only approval, background banners, and flat completed turns.
 - **Manage `agy` inside BB.** Check sign-in without spending tokens, install or run `agy update`, and load enabled `agy` plugin skills in `/`.
 

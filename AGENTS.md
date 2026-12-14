@@ -88,8 +88,11 @@ resumes, forks, changes accounts, or shuts down.
   for direct `session/new` system prompt delivery when `agy` advertises
   `_meta.antigravity.systemPrompt.append`, classifies `update_steps` directly
   into BB's native suppressed `planSteps` item shape
-  (`experimental_planStepsPresentation`), and formats `enter_plan_mode` and
-  `exit_plan_mode` cards. Use `detail` and `badge` for tool cards. Let the
+  (`experimental_planStepsPresentation`), formats `enter_plan_mode` and
+  `exit_plan_mode` cards, and treats explicit non-empty `event.name` values as
+  authoritative in `inferAntigravityToolName` so eager MCP tools never fall
+  through to title or `rawInput` heuristics. Use `detail` and `badge` for tool
+  cards. Let the
   compiler check `dialect.ts`, `builtin-provider.ts`, and `auto-compaction.ts`
   without `as any`.
 - `auto-compaction.ts` owns the single incremental `transcript.jsonl` reader,
