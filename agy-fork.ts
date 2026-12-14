@@ -26,9 +26,10 @@
  * - Forks only at the tip: the whole history is copied.
  */
 import { randomUUID } from "node:crypto";
-import { cpSync, copyFileSync, existsSync, rmSync } from "node:fs";
+import { cpSync, copyFileSync, existsSync, lstatSync, realpathSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, normalize } from "node:path";
+import { isAbsolute, join, normalize, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -196,4 +197,336 @@ export function forkAgyConversation(
     log(`could not copy the conversation's title for the fork: ${error instanceof Error ? error.message : String(error)}`);
   }
   return newId;
+}
+
+interface ProtoField {
+  readonly fieldNumber: number;
+  readonly wireType: 0 | 1 | 2 | 5;
+  readonly value: Uint8Array;
+  readonly raw: Uint8Array;
+}
+
+function skipProtoVarint(buf: Uint8Array, start: number): number | null {
+  let pos = start;
+  for (let count = 0; count < 10; count++) {
+    if (pos >= buf.length) return null;
+    const byte = buf[pos++]!;
+    if (count === 9 && byte > 0x01) return null;
+    if ((byte & 0x80) === 0) return pos;
+  }
+  return null;
+}
+
+function decodeProtoSafeUint(buf: Uint8Array, start: number): { readonly value: number; readonly next: number } | null {
+  let pos = start;
+  let value = 0;
+  let mult = 1;
+  for (let count = 0; count < 10; count++) {
+    if (pos >= buf.length) return null;
+    const byte = buf[pos++]!;
+    if (count === 9 && byte > 0x01) return null;
+    value += (byte & 0x7f) * mult;
+    if (!Number.isSafeInteger(value)) return null;
+    if ((byte & 0x80) === 0) return { value, next: pos };
+    mult *= 128;
+  }
+  return null;
+}
+
+function encodeProtoVarint(value: number): Uint8Array {
+  const bytes: number[] = [];
+  let remaining = value;
+  do {
+    let byte = remaining & 0x7f;
+    remaining = Math.floor(remaining / 128);
+    if (remaining > 0) byte |= 0x80;
+    bytes.push(byte);
+  } while (remaining > 0);
+  return Uint8Array.from(bytes);
+}
+
+function encodeProtoLengthDelimited(fieldNumber: number, payload: Uint8Array): Uint8Array {
+  return Buffer.concat([
+    encodeProtoVarint(fieldNumber * 8 + 2),
+    encodeProtoVarint(payload.length),
+    payload,
+  ]);
+}
+
+function decodeProtoFields(buf: Uint8Array): ProtoField[] | null {
+  const fields: ProtoField[] = [];
+  let pos = 0;
+  while (pos < buf.length) {
+    const start = pos;
+    const tag = decodeProtoSafeUint(buf, pos);
+    if (tag === null) return null;
+    pos = tag.next;
+    const wireType = tag.value % 8;
+    const fieldNumber = Math.floor(tag.value / 8);
+    if (fieldNumber < 1) return null;
+    if (wireType === 0) {
+      const next = skipProtoVarint(buf, pos);
+      if (next === null) return null;
+      fields.push({ fieldNumber, wireType: 0, value: buf.subarray(pos, next), raw: buf.subarray(start, next) });
+      pos = next;
+    } else if (wireType === 1) {
+      if (pos + 8 > buf.length) return null;
+      fields.push({ fieldNumber, wireType: 1, value: buf.subarray(pos, pos + 8), raw: buf.subarray(start, pos + 8) });
+      pos += 8;
+    } else if (wireType === 2) {
+      const length = decodeProtoSafeUint(buf, pos);
+      if (length === null || length.next + length.value > buf.length) return null;
+      const valueEnd = length.next + length.value;
+      fields.push({
+        fieldNumber,
+        wireType: 2,
+        value: buf.subarray(length.next, valueEnd),
+        raw: buf.subarray(start, valueEnd),
+      });
+      pos = valueEnd;
+    } else if (wireType === 5) {
+      if (pos + 4 > buf.length) return null;
+      fields.push({ fieldNumber, wireType: 5, value: buf.subarray(pos, pos + 4), raw: buf.subarray(start, pos + 4) });
+      pos += 4;
+    } else {
+      return null;
+    }
+  }
+  return fields;
+}
+
+function bytesToUtf8(bytes: Uint8Array): string {
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("utf8");
+}
+
+/** Returns `undefined` when the sub-message is malformed, `null` when it carries no workspace URI. */
+function extractWorkspaceUri(subMessage: Uint8Array): string | null | undefined {
+  const inner = decodeProtoFields(subMessage);
+  if (inner === null) return undefined;
+  let uri: string | null = null;
+  for (const field of inner) {
+    if (field.fieldNumber === 1 && field.wireType === 2) {
+      const text = bytesToUtf8(field.value);
+      if (text.length > 0) uri = text;
+    }
+  }
+  return uri;
+}
+
+function fileUriToPath(uri: string): string | null {
+  if (!/^file:\/\//i.test(uri)) return null;
+  try {
+    return fileURLToPath(uri);
+  } catch {
+    return null;
+  }
+}
+
+function normalizePathKey(path: string, platform: NodeJS.Platform): string {
+  const resolved = resolve(path);
+  return platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function addDarwinPrivateTwins(keys: Set<string>): void {
+  const roots = ["/var", "/tmp", "/etc"];
+  for (const key of [...keys]) {
+    for (const root of roots) {
+      if (key === root || key.startsWith(`${root}/`)) {
+        keys.add(`/private${key}`);
+      } else if (key === `/private${root}` || key.startsWith(`/private${root}/`)) {
+        keys.add(key.slice("/private".length));
+      }
+    }
+  }
+}
+
+function equivalentPathKeys(
+  rawPath: string,
+  realpathOf: (path: string) => string | null,
+  platform: NodeJS.Platform,
+): Set<string> {
+  const keys = new Set<string>([normalizePathKey(rawPath, platform)]);
+  const real = realpathOf(rawPath);
+  if (real !== null) keys.add(normalizePathKey(real, platform));
+  if (platform === "darwin") addDarwinPrivateTwins(keys);
+  return keys;
+}
+
+function setsOverlap(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  for (const value of a) {
+    if (b.has(value)) return true;
+  }
+  return false;
+}
+
+function defaultRealpath(path: string): string | null {
+  try {
+    return realpathSync(path);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Rewrites the primary workspace URI inside agy's `CortexTrajectoryMetadata` protobuf blob
+ * (`trajectory_metadata_blob`) to `newCwd` while preserving additional workspaces (such as
+ * BB thread storage) and every other protobuf field byte-for-byte.
+ *
+ * Returns `null` when the primary workspace already matches `newCwd`, when no workspace
+ * URI is present, or when the protobuf payload is malformed (fail-closed).
+ */
+export function rewriteTrajectoryMetadataWorkspace(
+  blob: Uint8Array,
+  newCwd: string,
+  options: {
+    realpath?: (path: string) => string | null;
+    platform?: NodeJS.Platform;
+  } = {},
+): Uint8Array | null {
+  if (!newCwd || !isAbsolute(newCwd)) return null;
+  const fields = decodeProtoFields(blob);
+  if (fields === null || fields.length === 0) return null;
+  const realpathOf = options.realpath ?? defaultRealpath;
+  const platform = options.platform ?? process.platform;
+
+  const workspaceUris = new Map<ProtoField, string | null>();
+  let oldPrimaryUri: string | null = null;
+  for (const field of fields) {
+    if (field.fieldNumber === 1 && field.wireType === 2) {
+      const uri = extractWorkspaceUri(field.value);
+      if (uri === undefined) return null;
+      workspaceUris.set(field, uri);
+      if (oldPrimaryUri === null && uri !== null && fileUriToPath(uri) !== null) {
+        oldPrimaryUri = uri;
+      }
+    }
+  }
+  if (oldPrimaryUri === null) {
+    for (const field of fields) {
+      if (field.fieldNumber === 7 && field.wireType === 2) {
+        const uri = bytesToUtf8(field.value);
+        if (fileUriToPath(uri) !== null) {
+          oldPrimaryUri = uri;
+          break;
+        }
+      }
+    }
+  }
+  if (oldPrimaryUri === null) return null;
+  const oldPrimaryPath = fileUriToPath(oldPrimaryUri);
+  if (oldPrimaryPath === null) return null;
+
+  const targetPath = resolve(newCwd);
+  const oldPrimaryKeys = equivalentPathKeys(oldPrimaryPath, realpathOf, platform);
+  const targetKeys = equivalentPathKeys(targetPath, realpathOf, platform);
+  if (setsOverlap(oldPrimaryKeys, targetKeys)) return null;
+
+  const newUri = pathToFileURL(targetPath).href;
+  const newUriBytes = Buffer.from(newUri, "utf8");
+  const newWorkspaceField = encodeProtoLengthDelimited(1, encodeProtoLengthDelimited(1, newUriBytes));
+  const newUriField = encodeProtoLengthDelimited(7, newUriBytes);
+
+  const entryMatchesAny = (uri: string | null, keys: ReadonlySet<string>): boolean => {
+    if (uri === null) return false;
+    const path = fileUriToPath(uri);
+    if (path === null) return false;
+    return setsOverlap(equivalentPathKeys(path, realpathOf, platform), keys);
+  };
+
+  const chunks: Uint8Array[] = [];
+  let emittedF1 = false;
+  let emittedF7 = false;
+  for (const field of fields) {
+    if (field.fieldNumber === 1 && field.wireType === 2) {
+      const uri = workspaceUris.get(field) ?? null;
+      if (entryMatchesAny(uri, oldPrimaryKeys)) {
+        if (!emittedF1) {
+          chunks.push(newWorkspaceField);
+          emittedF1 = true;
+        }
+        continue;
+      }
+      if (entryMatchesAny(uri, targetKeys)) continue;
+      chunks.push(field.raw);
+    } else if (field.fieldNumber === 7 && field.wireType === 2) {
+      const uri = bytesToUtf8(field.value);
+      if (entryMatchesAny(uri, oldPrimaryKeys)) {
+        if (!emittedF7) {
+          chunks.push(newUriField);
+          emittedF7 = true;
+        }
+        continue;
+      }
+      if (entryMatchesAny(uri, targetKeys)) continue;
+      chunks.push(field.raw);
+    } else {
+      chunks.push(field.raw);
+    }
+  }
+  return Buffer.concat(chunks);
+}
+
+/**
+ * Updates the persisted primary workspace directory in `<appDataDir>/conversations/<sessionId>.db`
+ * before `agy` opens the session via `session/resume` or `session/load`.
+ *
+ * `agy` retains the original `session/new` workspace in `trajectory_metadata_blob` across
+ * `session/resume` and `session/load`, causing `run_command` to fail if the thread switched
+ * directories (e.g. via `update_environment_directory`) and the old worktree was removed.
+ * Returns `true` when the database was updated, or `false` on no-op or best-effort skip.
+ */
+export function syncAgyConversationWorkspace(
+  appDataDir: string,
+  sessionId: string,
+  cwd: string,
+  Database: SqliteDatabaseClass,
+  log: (message: string) => void = () => {},
+): boolean {
+  if (!UUID_PATTERN.test(sessionId)) return false;
+  if (!cwd || !isAbsolute(cwd)) return false;
+  try {
+    if (!statSync(cwd).isDirectory()) return false;
+  } catch {
+    return false;
+  }
+  const dbPath = join(appDataDir, "conversations", `${sessionId}.db`);
+  try {
+    if (!lstatSync(dbPath).isFile()) return false;
+  } catch {
+    return false;
+  }
+  let db: SqliteDatabase | undefined;
+  try {
+    db = new Database(dbPath);
+    db.exec("PRAGMA busy_timeout = 5000");
+    const hasTable = db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'trajectory_metadata_blob'")
+      .all();
+    if (hasTable.length === 0) return false;
+    const initialRow = db.prepare("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'").all()[0];
+    if (!(initialRow?.data instanceof Uint8Array)) return false;
+    if (rewriteTrajectoryMetadataWorkspace(initialRow.data, cwd) === null) return false;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const currentRow = db.prepare("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'").all()[0];
+      const updated = currentRow?.data instanceof Uint8Array
+        ? rewriteTrajectoryMetadataWorkspace(currentRow.data, cwd)
+        : null;
+      if (updated === null) {
+        db.exec("ROLLBACK");
+        return false;
+      }
+      db.prepare("UPDATE trajectory_metadata_blob SET data = ? WHERE id = 'main'").run(updated);
+      db.exec("COMMIT");
+      return true;
+    } catch (error) {
+      try { db.exec("ROLLBACK"); } catch { /* Best effort. */ }
+      throw error;
+    }
+  } catch (error) {
+    log(`could not sync workspace directory for ${sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+    return false;
+  } finally {
+    try { db?.close(); } catch { /* Best effort. */ }
+  }
 }

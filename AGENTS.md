@@ -98,7 +98,10 @@ resumes, forks, changes accounts, or shuts down.
   `addTokenUsage` and reset on `session.reset`) without double-reading the file.
 - `acp-proxy.ts` owns restore, fork, instruction persistence and refresh
   (capturing `session/new` `_meta` instructions and falling back to
-  `<system_instructions>` lifting), and denied-permission follow-up on the ACP
+  `<system_instructions>` lifting), workspace directory sync via
+  `agy-fork.ts` (`syncAgyConversationWorkspace` updates `trajectory_metadata_blob`
+  before `session/resume`, `session/load`, and fallback `session/fork` when a
+  thread moves directories), and denied-permission follow-up on the ACP
   wire. Route proxy-originated requests through `request()` and session
   teardown through `clearSession()`. `profile-bindings.ts` binds the BB thread
   and sessions to their local profile.

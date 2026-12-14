@@ -68,7 +68,7 @@ import { existsSync, lstatSync, readdirSync, rmSync, unlinkSync, utimesSync } fr
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { atomicWriteFile, BoundedMap, readBoundedRegularFile, readNewlineLines, sanitizeSubprocessEnv } from "./runtime-primitives.ts";
-import { forkAgyConversation, resolveAgyAppDataDir, type SqliteDatabaseClass } from "./agy-fork.ts";
+import { forkAgyConversation, resolveAgyAppDataDir, syncAgyConversationWorkspace, type SqliteDatabaseClass } from "./agy-fork.ts";
 import { BB_ANTIGRAVITY_AUTH_STATE_ENV, readAgyAuthStateStamp } from "./auth-state.ts";
 import { readNewSwarmBoardMessages, readSwarmWorkerConversationIds } from "./swarm-board.ts";
 import {
@@ -834,6 +834,8 @@ export interface AgyAcpProxyOptions {
   appDataDir?: string;
   /** Copies an agy conversation and returns the new id; when set, the proxy advertises session/fork. */
   fork?(sourceSessionId: string): string;
+  /** Syncs a conversation's persisted primary workspace directory before session/resume or session/load. */
+  syncWorkspace?(sessionId: string, cwd: string): void;
   log?(message: string): void;
 }
 
@@ -933,7 +935,10 @@ export class AgyAcpProxy {
           break;
         case "session/load":
         case "session/resume":
-          if (typeof params.sessionId === "string") this.seedSwarmBoardCursor(params.sessionId, true);
+          if (typeof params.sessionId === "string") {
+            this.seedSwarmBoardCursor(params.sessionId, true);
+            if (typeof params.cwd === "string") this.syncWorkspace(params.sessionId, params.cwd);
+          }
           if (this.requireRestore) this.restoreRequests.add(message.id);
           return this.options.toAgent(this.reapplyInstructions(message, params) ?? line);
         case "session/prompt": {
@@ -1267,6 +1272,14 @@ export class AgyAcpProxy {
     return fresh;
   }
 
+  private syncWorkspace(sessionId: string, cwd: string): void {
+    try {
+      this.options.syncWorkspace?.(sessionId, cwd);
+    } catch (error) {
+      this.options.log?.(`could not sync workspace directory for ${sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   private reapplyInstructions(message: Json, params: Json): string | undefined {
     const sessionId = params.sessionId;
     if (typeof sessionId !== "string") return undefined;
@@ -1327,6 +1340,7 @@ export class AgyAcpProxy {
     const mcpServers = Array.isArray(params.mcpServers) ? params.mcpServers : [];
     this.sessions.set(forkedId, { cwd: params.cwd, mcpServers });
     this.seedSwarmBoardCursor(forkedId, true);
+    if (typeof params.cwd === "string") this.syncWorkspace(forkedId, params.cwd);
     const { sessionId: _source, _meta, ...rest } = params;
     this.request("session/resume", {
       ...rest,
@@ -1603,7 +1617,10 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
     appDataDir,
     ...(pendingLaunch.instructions !== undefined ? { launchInstructions: pendingLaunch.instructions } : {}),
     ...(pendingLaunch.requireRestore ? { requireRestore: true } : {}),
-    ...(Database ? { fork: (sourceId: string) => forkAgyConversation(appDataDir, sourceId, Database, undefined, log) } : {}),
+    ...(Database ? {
+      fork: (sourceId: string) => forkAgyConversation(appDataDir, sourceId, Database, undefined, log),
+      syncWorkspace: (sessionId: string, cwd: string) => { syncAgyConversationWorkspace(appDataDir, sessionId, cwd, Database, log); },
+    } : {}),
     log,
   });
   const handlers = createProxyLineHandlers({

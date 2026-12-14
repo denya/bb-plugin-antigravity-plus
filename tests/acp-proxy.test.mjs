@@ -4,7 +4,8 @@ import { execFileSync, spawn } from 'node:child_process';
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
 import { createInterface } from 'node:readline';
 import {
   AGY_ACP_PROXY_FLAG,
@@ -2692,4 +2693,124 @@ test('proxy deferred-tool 16 KB budget cutoff matches real SDK thread/start, res
       'thread/resume instructions must match SDK thread/start byte-for-byte at the 16 KB cutoff',
     );
   });
+});
+
+test('real host bridge updates persisted agy conversation workspace metadata before session/resume in a new directory', { skip: process.platform === 'win32' }, async t => {
+  const { root, env } = setupFakeAgy(t, fileURLToPath(new URL('./fake-acp-recorder.mjs', import.meta.url)));
+  const worktreeA = join(root, 'repo-wt-old');
+  const checkoutB = join(root, 'repo-main');
+  const threadStorage = join(root, 'thread-storage');
+  const sessionId = 'b5449c75-3010-4df4-b6be-2a3efaf34115';
+  const conversationsDir = join(env.HOME, '.gemini', 'antigravity-cli', 'conversations');
+  mkdirSync(worktreeA, { recursive: true });
+  mkdirSync(checkoutB, { recursive: true });
+  mkdirSync(threadStorage, { recursive: true });
+  mkdirSync(conversationsDir, { recursive: true });
+
+  const encodeVarint = value => {
+    const out = [];
+    let v = value;
+    do {
+      let byte = v & 0x7f;
+      v = Math.floor(v / 128);
+      if (v > 0) byte |= 0x80;
+      out.push(byte);
+    } while (v > 0);
+    return Buffer.from(out);
+  };
+  const lenField = (fieldNumber, payload) => {
+    const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(payload, 'utf8');
+    return Buffer.concat([encodeVarint((fieldNumber << 3) | 2), encodeVarint(buf.length), buf]);
+  };
+
+  const oldUri = pathToFileURL(worktreeA).href;
+  const newUri = pathToFileURL(checkoutB).href;
+  const extraUri = pathToFileURL(threadStorage).href;
+  const oldWorkspaceMsg = Buffer.concat([
+    lenField(1, oldUri),
+    lenField(2, oldUri),
+    lenField(4, 'feat/old-worktree-branch'),
+  ]);
+  const extraWorkspaceMsg = lenField(1, extraUri);
+  const initialBlob = Buffer.concat([
+    lenField(1, oldWorkspaceMsg),
+    lenField(1, extraWorkspaceMsg),
+    lenField(6, sessionId),
+    lenField(7, oldUri),
+    lenField(7, extraUri),
+    lenField(18, 'default-cli-project'),
+  ]);
+
+  const dbPath = join(conversationsDir, `${sessionId}.db`);
+  const db = new DatabaseSync(dbPath);
+  db.exec('PRAGMA journal_mode = WAL');
+  db.exec('CREATE TABLE trajectory_metadata_blob (id text DEFAULT "main", data blob, PRIMARY KEY (id))');
+  db.prepare('INSERT INTO trajectory_metadata_blob (id, data) VALUES (?, ?)').run('main', initialBlob);
+  db.close();
+
+  // Delete the old worktree before resuming in checkoutB (matching update_environment_directory + git worktree remove).
+  rmSync(worktreeA, { recursive: true, force: true });
+
+  await withHost(env, async ({ call }) => {
+    const base = sessionParams(checkoutB, 'thr-cwd-move');
+    const resumed = await call('thread/resume', {
+      ...base,
+      cwd: checkoutB,
+      providerThreadId: sessionId,
+    });
+    assert.equal(resumed.result?.providerThreadId, sessionId, JSON.stringify(resumed));
+  });
+
+  const checkDb = new DatabaseSync(dbPath);
+  try {
+    const updated = Buffer.from(checkDb.prepare('SELECT data FROM trajectory_metadata_blob WHERE id = ?').get('main').data);
+    assert.equal(updated.includes(Buffer.from(newUri, 'utf8')), true, 'trajectory_metadata_blob must contain the resumed checkoutB URI');
+    assert.equal(updated.includes(Buffer.from(oldUri, 'utf8')), false, 'stale deleted worktreeA URI must be removed');
+    assert.equal(updated.includes(Buffer.from('feat/old-worktree-branch', 'utf8')), false, 'stale old branch metadata must be cleared');
+    assert.equal(updated.includes(Buffer.from(extraUri, 'utf8')), true, 'additional workspace (thread-storage) must be preserved');
+    assert.equal(updated.includes(Buffer.from('default-cli-project', 'utf8')), true, 'unrelated protobuf fields must be preserved');
+  } finally {
+    checkDb.close();
+  }
+});
+
+test('proxy syncs conversation workspace before forwarding session/resume, session/load, and fallback session/fork and degrades on errors', () => {
+  const events = [];
+  const logs = [];
+  let lastInternalId;
+  const store = createInstructionStore(undefined);
+  const proxy = new AgyAcpProxy({
+    toAgent: raw => {
+      const msg = JSON.parse(raw);
+      if (typeof msg.id === 'string') lastInternalId = msg.id;
+      events.push(`toAgent:${msg.method}:${msg.params?.sessionId}:${msg.params?.cwd}`);
+    },
+    toClient: () => {},
+    store,
+    fork: () => 'forked-session-id',
+    syncWorkspace: (sessionId, cwd) => {
+      events.push(`sync:${sessionId}:${cwd}`);
+      if (sessionId === 'throw-id') throw new Error('sqlite busy');
+    },
+    log: msg => logs.push(msg),
+  });
+
+  proxy.fromClient(line({ id: 1, method: 'session/resume', params: { sessionId: 'sess-1', cwd: '/new/a', mcpServers: [] } }));
+  proxy.fromClient(line({ id: 2, method: 'session/load', params: { sessionId: 'sess-2', cwd: '/new/b', mcpServers: [] } }));
+  proxy.fromClient(line({ id: 3, method: 'session/fork', params: { sessionId: 'sess-1', cwd: '/new/c', mcpServers: [] } }));
+  assert.ok(lastInternalId, 'fallback session/fork must emit internal session/resume');
+  proxy.fromAgent(line({ id: lastInternalId, result: {} }));
+  proxy.fromClient(line({ id: 4, method: 'session/resume', params: { sessionId: 'throw-id', cwd: '/new/d', mcpServers: [] } }));
+
+  assert.deepEqual(events, [
+    'sync:sess-1:/new/a',
+    'toAgent:session/resume:sess-1:/new/a',
+    'sync:sess-2:/new/b',
+    'toAgent:session/load:sess-2:/new/b',
+    'sync:forked-session-id:/new/c',
+    'toAgent:session/resume:forked-session-id:/new/c',
+    'sync:throw-id:/new/d',
+    'toAgent:session/resume:throw-id:/new/d',
+  ]);
+  assert.ok(logs.some(entry => entry.includes('sqlite busy')));
 });
