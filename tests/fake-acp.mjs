@@ -57,6 +57,43 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (m.method === 'session/prompt') {
     promptId = m.id;
     const promptText = Array.isArray(m.params?.prompt) ? m.params.prompt.map(p => p.text || '').join('\n') : '';
+    if (promptText.includes('native-usage-test') || promptText.includes('legacy-usage-test')) {
+      const native = promptText.includes('native-usage-test');
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: 'usage_update',
+            used: native ? 15185 : 1500,
+            size: 1048576,
+          },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } },
+      });
+      reply(
+        promptId,
+        native
+          ? {
+              stopReason: 'end_turn',
+              usage: {
+                inputTokens: 15127,
+                outputTokens: 58,
+                cachedReadTokens: 0,
+                cachedWriteTokens: 12,
+                thoughtTokens: 56,
+                totalTokens: 15185,
+              },
+            }
+          : { stopReason: 'end_turn' },
+      );
+      return;
+    }
     if (
       promptText.includes('quota-limit-test') ||
       promptText.includes('quota-prose-test') ||

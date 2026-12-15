@@ -5,7 +5,11 @@ import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { threadDeltaSchema } from "@get-bb/plugin-sdk/provider-bridge";
+import { fileURLToPath } from "node:url";
 import { createAutoCompactionTracker } from "../auto-compaction.ts";
+import { sessionParams, setupFakeAgy, withHost } from "./host-bridge-fixture.mjs";
+
+const agentFixture = fileURLToPath(new URL("./fake-acp.mjs", import.meta.url));
 
 const VALID_UUID = "9a6a33d2-0afa-4caa-9e67-30de71f632d5";
 
@@ -491,4 +495,207 @@ test("auto-compaction tracker ignores a POSIX FIFO at transcript.jsonl without b
     params: { threadId: "thr_fifo", deltas: [{ kind: "turn.boundary", status: "completed" }] },
   };
   assert.equal(tracker.processStdoutMessage(msg), false);
+});
+
+test("defers to native SDK usage deltas without Turn-1 double-emission while preserving auto-compaction and reset re-probing", t => {
+  const root = mkdtempSync(join(tmpdir(), "agp-native-usage-handoff-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const transcript = makeTranscriptDir(root);
+  writeFileSync(transcript, "");
+
+  const tracker = createAutoCompactionTracker({ resolveTranscriptPath: () => transcript });
+  t.after(() => tracker.dispose());
+  const send = (...deltas) => JSON.parse(tracker.processStdoutLine(deltaLine("thr_native", deltas))).params.deltas;
+
+  tracker.handleInboundRequest({ method: "thread/start", params: { threadId: "thr_native" } });
+  tracker.processStdoutLine(identityNotificationLine("thr_native", VALID_UUID));
+
+  // Turn 0: zero-token command (such as /usage) must stay in probing rather than locking to transcript.
+  assert.deepEqual(
+    send({ kind: "contextWindow", used: 0, size: 1048576, estimated: false }).map(d => d.kind),
+    ["contextWindow"],
+  );
+  assert.deepEqual(
+    send({ kind: "turn.boundary", status: "completed" }).map(d => d.kind),
+    ["turn.boundary"],
+  );
+
+  // Turn 0b: interrupted Turn 1 with a partial PLANNER_RESPONSE clears the probe buffer and stays probing.
+  appendFileSync(
+    transcript,
+    `${JSON.stringify({ step_index: 0, type: "PLANNER_RESPONSE", status: "DONE", input_tokens: 90, output_tokens: 10 })}\n`,
+  );
+  assert.deepEqual(
+    send({ kind: "contextWindow", used: 100, size: 1048576, estimated: false }).map(d => d.kind),
+    ["contextWindow"],
+  );
+  assert.deepEqual(
+    send({ kind: "turn.boundary", status: "interrupted" }).map(d => d.kind),
+    ["turn.boundary"],
+  );
+
+  // Turn 1: mid-turn contextWindow buffers transcript PLANNER_RESPONSE instead of emitting eagerly.
+  appendFileSync(
+    transcript,
+    `${JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", input_tokens: 15127, output_tokens: 58 })}\n`,
+  );
+  assert.deepEqual(
+    send({ kind: "contextWindow", used: 15185, size: 1048576, estimated: false }).map(d => d.kind),
+    ["contextWindow"],
+    "probing turn must not eagerly emit transcript usage before native SDK usage can arrive",
+  );
+
+  // Native SDK usage arrives before turn.boundary and locks the thread to native ownership.
+  const nativeDelta = {
+    kind: "usage",
+    last: {
+      totalTokens: 15185,
+      inputTokens: 15115,
+      cachedInputTokens: 12,
+      cacheReadInputTokens: 0,
+      cacheWriteInputTokens: 12,
+      outputTokens: 58,
+      reasoningOutputTokens: 56,
+    },
+    total: {
+      totalTokens: 15185,
+      inputTokens: 15115,
+      cachedInputTokens: 12,
+      cacheReadInputTokens: 0,
+      cacheWriteInputTokens: 12,
+      outputTokens: 58,
+      reasoningOutputTokens: 56,
+    },
+    modelContextWindow: 1048576,
+  };
+  assert.deepEqual(send(nativeDelta), [nativeDelta]);
+
+  // Late transcript flush on turn.boundary must NOT overwrite native usage.
+  appendFileSync(
+    transcript,
+    `${JSON.stringify({ step_index: 2, type: "PLANNER_RESPONSE", status: "DONE", input_tokens: 400, output_tokens: 50 })}\n`,
+  );
+  assert.deepEqual(
+    send({ kind: "turn.boundary", status: "completed" }).map(d => d.kind),
+    ["turn.boundary"],
+  );
+
+  // Auto-compaction CHECKPOINT must still surface even while usage ownership is native.
+  appendFileSync(
+    transcript,
+    `${JSON.stringify({ step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", input_tokens: 500000, output_tokens: 100 })}\n` +
+      `${JSON.stringify({ step_index: 4, type: "CHECKPOINT", status: "DONE", input_tokens: 500000, output_tokens: 4000 })}\n`,
+  );
+  const compacted = send({ kind: "contextWindow", used: 22000, size: 1048576, estimated: false });
+  assert.deepEqual(
+    compacted.map(d => d.kind),
+    ["item.open", "item.close", "context.compacted", "contextWindow"],
+    "native usage mode must still emit auto-compaction cards without injecting transcript usage",
+  );
+
+  // session.reset re-enters probing; a legacy two-frame turn buffers on contextWindow and flushes on turn.boundary.
+  assert.deepEqual(send({ kind: "session.reset" }).map(d => d.kind), ["session.reset"]);
+  appendFileSync(
+    transcript,
+    `${JSON.stringify({ step_index: 5, type: "PLANNER_RESPONSE", status: "DONE", input_tokens: 700, output_tokens: 100 })}\n`,
+  );
+  assert.deepEqual(
+    send({ kind: "contextWindow", used: 800, size: 1048576, estimated: false }).map(d => d.kind),
+    ["contextWindow"],
+    "post-reset probing turn buffers on contextWindow",
+  );
+  const flushedLegacy = send({ kind: "turn.boundary", status: "completed" });
+  assert.deepEqual(flushedLegacy.map(d => d.kind), ["usage", "turn.boundary"]);
+  assert.equal(threadDeltaSchema.parse(flushedLegacy[0]).last.totalTokens, 800);
+
+  // Once locked into transcript mode, Turn 2 emits eagerly on contextWindow again.
+  appendFileSync(
+    transcript,
+    `${JSON.stringify({ step_index: 6, type: "PLANNER_RESPONSE", status: "DONE", input_tokens: 200, output_tokens: 50 })}\n`,
+  );
+  const turn2 = send({ kind: "contextWindow", used: 1050, size: 1048576, estimated: false });
+  assert.deepEqual(turn2.map(d => d.kind), ["contextWindow", "usage"]);
+  assert.equal(threadDeltaSchema.parse(turn2[1]).total.totalTokens, 1050);
+});
+
+test("real host bridge emits exactly one usage delta for native result.usage and falls back when absent", { skip: process.platform === "win32" }, async t => {
+  const { root, env } = setupFakeAgy(t, agentFixture);
+  const nativeUuid = "3c6f9c2a-6d7a-4b11-94e2-6b6f1f6d0b11";
+  const legacyUuid = "8b4e2d1f-1c3a-4e22-8a5c-2f7b9e4a1c22";
+
+  await withHost({ ...env, FAKE_ACP_SESSION_ID: nativeUuid }, async ({ call, messages, waitFor }) => {
+    const params = sessionParams(root, "thr_bridge_native");
+    const started = await call("thread/start", params);
+    assert.equal(started.result?.providerThreadId, nativeUuid);
+
+    const transcriptDir = join(root, "home", ".gemini", "antigravity-cli", "brain", nativeUuid, ".system_generated", "logs");
+    mkdirSync(transcriptDir, { recursive: true });
+    writeFileSync(
+      join(transcriptDir, "transcript.jsonl"),
+      `${JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", input_tokens: 15127, output_tokens: 58 })}\n`,
+    );
+
+    const from = messages.length;
+    const turn = await call("turn/start", {
+      ...params,
+      providerThreadId: nativeUuid,
+      clientRequestId: "creq_23456789ab",
+      input: [{ type: "text", text: "native-usage-test" }],
+    });
+    assert.ok(turn.result, JSON.stringify(turn));
+    await waitFor(message => messages.indexOf(message) >= from && message.params?.deltas?.some(d => d.kind === "turn.boundary"));
+
+    const deltas = messages.slice(from).flatMap(message => message.params?.deltas ?? []);
+    const usageDeltas = deltas.filter(delta => delta.kind === "usage");
+    assert.equal(usageDeltas.length, 1, `expected exactly one native usage delta, got ${JSON.stringify(usageDeltas)}`);
+    assert.equal(usageDeltas[0].last.reasoningOutputTokens, 56);
+    assert.equal(usageDeltas[0].last.cacheWriteInputTokens, 12);
+    assert.equal(usageDeltas[0].last.totalTokens, 15185);
+
+    appendFileSync(
+      join(transcriptDir, "transcript.jsonl"),
+      `${JSON.stringify({ step_index: 2, type: "PLANNER_RESPONSE", status: "DONE", input_tokens: 15127, output_tokens: 58 })}\n`,
+    );
+    const from2 = messages.length;
+    const turn2 = await call("turn/start", {
+      ...params,
+      providerThreadId: nativeUuid,
+      clientRequestId: "creq_456789abcd",
+      input: [{ type: "text", text: "native-usage-test" }],
+    });
+    assert.ok(turn2.result, JSON.stringify(turn2));
+    await waitFor(message => messages.indexOf(message) >= from2 && message.params?.deltas?.some(d => d.kind === "turn.boundary"));
+    const usageDeltas2 = messages.slice(from2).flatMap(message => message.params?.deltas ?? []).filter(delta => delta.kind === "usage");
+    assert.equal(usageDeltas2.length, 1, `expected exactly one native usage delta on turn 2, got ${JSON.stringify(usageDeltas2)}`);
+    assert.equal(usageDeltas2[0].total.reasoningOutputTokens, 112);
+  });
+
+  await withHost({ ...env, FAKE_ACP_SESSION_ID: legacyUuid }, async ({ call, messages, waitFor }) => {
+    const params = sessionParams(root, "thr_bridge_legacy");
+    const started = await call("thread/start", params);
+    assert.equal(started.result?.providerThreadId, legacyUuid);
+
+    const transcriptDir = join(root, "home", ".gemini", "antigravity-cli", "brain", legacyUuid, ".system_generated", "logs");
+    mkdirSync(transcriptDir, { recursive: true });
+    writeFileSync(
+      join(transcriptDir, "transcript.jsonl"),
+      `${JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", input_tokens: 1200, cache_read_tokens: 100, output_tokens: 200 })}\n`,
+    );
+
+    const from = messages.length;
+    const turn = await call("turn/start", {
+      ...params,
+      providerThreadId: legacyUuid,
+      clientRequestId: "creq_3456789abc",
+      input: [{ type: "text", text: "legacy-usage-test" }],
+    });
+    assert.ok(turn.result, JSON.stringify(turn));
+    await waitFor(message => messages.indexOf(message) >= from && message.params?.deltas?.some(d => d.kind === "turn.boundary"));
+
+    const deltas = messages.slice(from).flatMap(message => message.params?.deltas ?? []);
+    const usageDeltas = deltas.filter(delta => delta.kind === "usage");
+    assert.equal(usageDeltas.length, 1, `expected exactly one fallback usage delta, got ${JSON.stringify(usageDeltas)}`);
+    assert.equal(usageDeltas[0].last.totalTokens, 1500);
+    assert.equal(usageDeltas[0].last.cacheReadInputTokens, 100);
+  });
 });
