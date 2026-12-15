@@ -593,11 +593,23 @@ test("defers to native SDK usage deltas without Turn-1 double-emission while pre
     "native usage mode must still emit auto-compaction cards without injecting transcript usage",
   );
 
-  // session.reset re-enters probing; a legacy two-frame turn buffers on contextWindow and flushes on turn.boundary.
+  // session.reset re-enters probing; an interrupted turn drops its buffered steps so they do not bleed into the next legacy turn.
   assert.deepEqual(send({ kind: "session.reset" }).map(d => d.kind), ["session.reset"]);
   appendFileSync(
     transcript,
-    `${JSON.stringify({ step_index: 5, type: "PLANNER_RESPONSE", status: "DONE", input_tokens: 700, output_tokens: 100 })}\n`,
+    `${JSON.stringify({ step_index: 5, type: "PLANNER_RESPONSE", status: "DONE", input_tokens: 99, output_tokens: 1 })}\n`,
+  );
+  assert.deepEqual(
+    send({ kind: "contextWindow", used: 100, size: 1048576, estimated: false }).map(d => d.kind),
+    ["contextWindow"],
+  );
+  assert.deepEqual(
+    send({ kind: "turn.boundary", status: "interrupted" }).map(d => d.kind),
+    ["turn.boundary"],
+  );
+  appendFileSync(
+    transcript,
+    `${JSON.stringify({ step_index: 6, type: "PLANNER_RESPONSE", status: "DONE", input_tokens: 700, output_tokens: 100 })}\n`,
   );
   assert.deepEqual(
     send({ kind: "contextWindow", used: 800, size: 1048576, estimated: false }).map(d => d.kind),
@@ -607,11 +619,12 @@ test("defers to native SDK usage deltas without Turn-1 double-emission while pre
   const flushedLegacy = send({ kind: "turn.boundary", status: "completed" });
   assert.deepEqual(flushedLegacy.map(d => d.kind), ["usage", "turn.boundary"]);
   assert.equal(threadDeltaSchema.parse(flushedLegacy[0]).last.totalTokens, 800);
+  assert.equal(threadDeltaSchema.parse(flushedLegacy[0]).total.totalTokens, 800, "aborted probing step must not bleed into next turn total");
 
   // Once locked into transcript mode, Turn 2 emits eagerly on contextWindow again.
   appendFileSync(
     transcript,
-    `${JSON.stringify({ step_index: 6, type: "PLANNER_RESPONSE", status: "DONE", input_tokens: 200, output_tokens: 50 })}\n`,
+    `${JSON.stringify({ step_index: 7, type: "PLANNER_RESPONSE", status: "DONE", input_tokens: 200, output_tokens: 50 })}\n`,
   );
   const turn2 = send({ kind: "contextWindow", used: 1050, size: 1048576, estimated: false });
   assert.deepEqual(turn2.map(d => d.kind), ["contextWindow", "usage"]);
