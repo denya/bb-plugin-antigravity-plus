@@ -2677,9 +2677,32 @@ function BuiltinProviderSettingsSection() {
 const REPO_URL = "https://github.com/tymshe/bb-plugin-antigravity-plus";
 const REPO_ISSUES_URL = `${REPO_URL}/issues`;
 const PLUGIN_VERSION = packageJson.version;
+const PLUGIN_RELEASED_AT = packageJson.releasedAt;
+const REPO_RELEASE_URL = `${REPO_URL}/releases/tag/v${PLUGIN_VERSION}`;
+const RELEASE_MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"] as const;
+
+function formatPluginReleaseDate(isoDate: unknown): string | null {
+  if (typeof isoDate !== "string") return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate.trim());
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return `${RELEASE_MONTH_NAMES[month - 1]} ${day}, ${year}`;
+}
 
 function ProjectLinksSettingsSection() {
   const navigate = useBbNavigate();
+  const releaseDateLabel = formatPluginReleaseDate(PLUGIN_RELEASED_AT);
 
   return (
     <div className="space-y-2">
@@ -2725,8 +2748,16 @@ function ProjectLinksSettingsSection() {
           </button>
         </div>
       </div>
-      <div className="px-0.5 text-[11px] tabular-nums text-muted-foreground/75">
-        Version {PLUGIN_VERSION}
+      <div className="flex flex-wrap items-center gap-1.5 px-0.5 text-[11px] tabular-nums text-muted-foreground/75">
+        <button
+          type="button"
+          title={REPO_RELEASE_URL}
+          onClick={() => navigate.openUrl(REPO_RELEASE_URL)}
+          className="cursor-pointer transition-colors hover:text-foreground hover:underline"
+        >
+          Version {PLUGIN_VERSION}
+          {releaseDateLabel ? ` · Released ${releaseDateLabel}` : ""}
+        </button>
       </div>
     </div>
   );

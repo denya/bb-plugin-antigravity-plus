@@ -19,7 +19,7 @@ This document defines the repeatable validation, release, and marketplace update
      - Every screenshot in `package.json` `bbMarketplace.screenshots` exists in `assets/screenshots/`, is embedded in `README.md`, is at most 2 MiB, and is at least 1200 px wide (with no unreferenced leftover screenshots).
      - Zero local home paths (`/Users/...`, `/home/...`), personal email addresses, or stale upstream references in tracked files.
      - Every runtime `.ts` module reachable from `server.ts` and `host.ts` imports cleanly in a fresh Node process without creating `.bb` in an isolated home or leaving active timers or handles.
-     - Plugin `.ts` and `.tsx` runtime files pass `scripts/subprocess-policy.mjs` (no shell-enabled subprocess calls such as `shell: true`, `exec`/`execSync`, dynamic `child_process` imports, or shell `-c`/`/c` flags, and explicit top-level `windowsHide: true` on every subprocess call), pass `scripts/file-read-policy.mjs` (no raw `readFileSync`/`readFile`/`openSync`/`open`/`openAsBlob`/`createReadStream` from `node:fs*` outside `runtime-primitives.ts` and `cli.ts`'s narrow `readFileSync` allowlist), contain no `node:readline` imports (which split JSON-RPC lines on `U+2028`/`U+2029`), derive the Settings footer version in `app.tsx` and `dist/app.js` from `package.json`, pin `dependencies["@get-bb/plugin-sdk"]` cleanly against `engines.bbPluginSdk`, and keep `dist/` untracked in Git.
+     - Plugin `.ts` and `.tsx` runtime files pass `scripts/subprocess-policy.mjs` (no shell-enabled subprocess calls such as `shell: true`, `exec`/`execSync`, dynamic `child_process` imports, or shell `-c`/`/c` flags, and explicit top-level `windowsHide: true` on every subprocess call), pass `scripts/file-read-policy.mjs` (no raw `readFileSync`/`readFile`/`openSync`/`open`/`openAsBlob`/`createReadStream` from `node:fs*` outside `runtime-primitives.ts` and `cli.ts`'s narrow `readFileSync` allowlist), contain no `node:readline` imports (which split JSON-RPC lines on `U+2028`/`U+2029`), derive the Settings footer version and `releasedAt` date in `app.tsx` and `dist/app.js` from `package.json`, pin `dependencies["@get-bb/plugin-sdk"]` cleanly against `engines.bbPluginSdk`, and keep `dist/` untracked in Git.
      - `npm pack --dry-run --ignore-scripts` contains all required entrypoints and excludes `.map`, `.env`, and scratch files.
    - `npm pack --dry-run --ignore-scripts`
 2. **Dependency audit** (`ubuntu-latest` on Node 24):
@@ -36,7 +36,7 @@ Run these steps on a machine with BB. The live checks also require a signed-in `
    ```sh
    bb plugin types .
    ```
-   Update `version` in `package.json` (`scripts/smoke.mjs` reads `manifest.version` automatically), and update `range` in `docs/marketplace-entry.template.json` if crossing a major/minor floor.
+   Update `version` and `releasedAt` (`YYYY-MM-DD`, verified by `scripts/check-release.mjs` and `scripts/release.mjs`) in `package.json` (`scripts/smoke.mjs` reads `manifest.version` automatically), and update `range` in `docs/marketplace-entry.template.json` if crossing a major/minor floor.
 2. Run `npm run release:check` from a clean checkout to run the local preflight without changing Git or publishing. Add `-- --smoke` to include the signed-in CLI smoke check. To run the individual checks:
    ```sh
    bb plugin types --check .

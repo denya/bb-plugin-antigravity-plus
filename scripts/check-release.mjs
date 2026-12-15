@@ -221,6 +221,20 @@ if (
 if (!license.includes(pkg.author)) {
   fail(`LICENSE does not include package.json author "${pkg.author}"`);
 }
+function isValidIsoCalendarDate(value) {
+  if (typeof value !== "string") return false;
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const check = new Date(Date.UTC(year, month - 1, day));
+  return check.getUTCFullYear() === year && check.getUTCMonth() === month - 1 && check.getUTCDate() === day;
+}
+if (!isValidIsoCalendarDate(pkg.releasedAt)) {
+  fail(`package.json releasedAt must be a valid YYYY-MM-DD calendar date (got "${pkg.releasedAt}")`);
+}
 
 function parseSemverParts(raw) {
   const match = /^(\d+)(?:\.(\d+))?(?:\.(\d+))?$/.exec(String(raw ?? "").trim());
@@ -594,9 +608,10 @@ for (const mod of appModules) {
 const appSource = stripComments(readUtf8("app.tsx"));
 if (
   !/import\s+\w+\s+from\s+["']\.\/package\.json["']/.test(appSource) ||
-  !/\bPLUGIN_VERSION\s*=\s*packageJson\.version\b/.test(appSource)
+  !/\bPLUGIN_VERSION\s*=\s*packageJson\.version\b/.test(appSource) ||
+  !/\bPLUGIN_RELEASED_AT\s*=\s*packageJson\.releasedAt\b/.test(appSource)
 ) {
-  fail("app.tsx must derive PLUGIN_VERSION from ./package.json (packageJson.version) instead of hardcoding");
+  fail("app.tsx must derive PLUGIN_VERSION and PLUGIN_RELEASED_AT from ./package.json instead of hardcoding");
 }
 const builtAppPath = join(ROOT, "dist/app.js");
 if (existsSync(builtAppPath)) {
@@ -606,6 +621,13 @@ if (existsSync(builtAppPath)) {
   }
   if (!builtApp.includes(`version:"${pkg.version}"`) && !builtApp.includes(`"${pkg.version}"`)) {
     fail(`Built dist/app.js does not contain package.json version "${pkg.version}"`);
+  }
+  if (
+    typeof pkg.releasedAt === "string" &&
+    !builtApp.includes(`releasedAt:"${pkg.releasedAt}"`) &&
+    !builtApp.includes(`"${pkg.releasedAt}"`)
+  ) {
+    fail(`Built dist/app.js does not contain package.json releasedAt "${pkg.releasedAt}"`);
   }
 }
 // Host RPC contract fitness check: every method declared in hostContract must be implemented by host.ts.

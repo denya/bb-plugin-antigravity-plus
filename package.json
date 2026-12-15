@@ -1,6 +1,7 @@
 {
   "name": "bb-plugin-antigravity-plus",
   "version": "0.2.28",
+  "releasedAt": "2026-12-14",
   "type": "module",
   "license": "MIT",
   "author": "Tim Sherstyuk",

@@ -29,11 +29,27 @@ function verify() {
     throw new Error("Git author must use a noreply email.");
   }
 
-  const { version } = JSON.parse(readFileSync(join(cwd, "package.json"), "utf8"));
+  const { version, releasedAt } = JSON.parse(readFileSync(join(cwd, "package.json"), "utf8"));
   const lock = JSON.parse(readFileSync(join(cwd, "package-lock.json"), "utf8"));
   if (typeof version !== "string" || !/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(version) ||
       lock.version !== version || lock.packages?.[""]?.version !== version) {
     throw new Error("The package and both lockfile version fields must match a release version.");
+  }
+  const dateMatch = typeof releasedAt === "string" ? /^(\d{4})-(\d{2})-(\d{2})$/.exec(releasedAt.trim()) : null;
+  const dateCheck = dateMatch ? new Date(Date.UTC(Number(dateMatch[1]), Number(dateMatch[2]) - 1, Number(dateMatch[3]))) : null;
+  if (
+    !dateMatch || !dateCheck ||
+    dateCheck.getUTCFullYear() !== Number(dateMatch[1]) ||
+    dateCheck.getUTCMonth() !== Number(dateMatch[2]) - 1 ||
+    dateCheck.getUTCDate() !== Number(dateMatch[3])
+  ) {
+    throw new Error(`package.json releasedAt must be a valid YYYY-MM-DD calendar date (got "${releasedAt}").`);
+  }
+  if (!git("tag", "--list", `v${version}`)) {
+    const headDate = git("show", "-s", "--format=%cs", "HEAD");
+    if (headDate && releasedAt < headDate) {
+      throw new Error(`package.json releasedAt (${releasedAt}) is older than HEAD commit date (${headDate}); update releasedAt before tagging v${version}.`);
+    }
   }
   if (git("ls-files", "dist/")) throw new Error("Git tracks files under dist/.");
 
