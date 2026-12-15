@@ -82,7 +82,10 @@ resumes, forks, changes accounts, or shuts down.
 - `dialect.ts` uses SDK types for items and presentations, sets
   `deferBridgeTools: true` (matching BB's built-in `antigravity` dialect so
   `bb-bridge` stays within `agy`'s MCP tool budget via `bb_search_tools` and
-  `bb_call_tool`), unwraps deferred `bb-bridge` `bb_call_tool` and
+  `bb_call_tool`), exports `antigravityModelSupportFromSessionModels` as
+  `modelSupportFromSessionModels` so `session/new` `models.availableModels`
+  populates every model's reasoning ladder (`reasoningDiscovery: "known"`) on
+  the initial discovery call without per-model cache-bypass probes, unwraps deferred `bb-bridge` `bb_call_tool` and
   `bb_search_tools` calls into native BB tool cards with surrogate-safe 64 KiB
   preview truncation and `data:image` scrubbing, exposes `systemPromptParams`
   for direct `session/new` system prompt delivery when `agy` advertises
@@ -107,7 +110,13 @@ resumes, forks, changes accounts, or shuts down.
   `<system_instructions>` lifting), workspace directory sync via
   `agy-fork.ts` (`syncAgyConversationWorkspace` updates `trajectory_metadata_blob`
   before `session/resume`, `session/load`, and fallback `session/fork` when a
-  thread moves directories), and denied-permission follow-up on the ACP
+  thread moves directories), guarded ephemeral `model/list` discovery cleanup
+  (`cli.ts` passes `--ephemeral-discovery` strictly on `model/list` ACP
+  launches; the proxy advertises `sessionCapabilities.delete`, answers
+  `session/delete` by sending `session/close` before calling
+  `cleanupEphemeralDiscoverySession` in `agy-fork.ts`, retries on child exit if
+  still uncleaned, and permanently disqualifies deletion on any prompt, resume,
+  load, fork, or second `session/new`), and denied-permission follow-up on the ACP
   wire. Route proxy-originated requests through `request()` and session
   teardown through `clearSession()`. `profile-bindings.ts` binds the BB thread
   and sessions to their local profile.
@@ -144,6 +153,7 @@ resumes, forks, changes accounts, or shuts down.
 | Requested change | Start here | Check or update |
 | --- | --- | --- |
 | Resume, fork, or auth reload | `host.ts`, `acp-proxy.ts`, `profile-bindings.ts` | Proxy and host contracts, security docs |
+| Model discovery or discovery stub cleanup | `dialect.ts`, `cli.ts`, `acp-proxy.ts`, `agy-fork.ts` | Dialect, CLI, fork, and real SDK bridge `model/list` tests; `SECURITY.md` |
 | Tool cards, approvals, or mode | `dialect.ts`, `host.ts`, `subagents.ts` | SDK bridge tests, `docs/FEATURES.md`, `docs/REVIEW.md` |
 | Background tasks, quotas, transient 5xx/API error notices, or compaction | The matching tracker | Tracker tests and outbound order |
 | Provider settings, usage, or installation | `server.ts`, `maintenance.ts`, `usage.ts` | Release parity, host usage caches keyed on `auth-state.ts`, `docs/FEATURES.md`, `docs/REVIEW.md` |

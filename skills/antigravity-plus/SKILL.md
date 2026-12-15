@@ -9,7 +9,7 @@ Threads on `antigravity-plus` run the locally installed Antigravity CLI (`agy ac
 
 ## Models and reasoning levels
 
-`antigravity-plus` caches CLI-discovered models per host (`models.scope: "host"`) and exposes per-model reasoning efforts (`low`, `medium`, `high`, `xhigh`, `max`, depending on the model). Fixed-effort models (such as `gpt-oss-120b-medium`) report `supportedReasoningEfforts: []`.
+`antigravity-plus` caches CLI-discovered models per host (`models.scope: "host"`) and exposes per-model reasoning efforts (`low`, `medium`, `high`, `xhigh`, `max`, depending on the model). Initial discovery derives every model's reasoning ladder (`reasoningDiscovery: "known"`) from `session/new` `models.availableModels` upfront and cleans up its throwaway zero-step discovery stub database on teardown. Fixed-effort models (such as `gpt-oss-120b-medium`) report `supportedReasoningEfforts: []`.
 
 - Pass `--json` to inspect per-model reasoning support:
 
