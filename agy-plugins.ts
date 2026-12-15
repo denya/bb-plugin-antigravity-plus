@@ -31,6 +31,7 @@ export interface AgyPluginSkillRootsArgs {
 
 const MANIFEST_DIRS = ["", ".antigravity-plugin", ".gemini-plugin"];
 const WORKSPACE_PLUGIN_DIRS = [".agents", ".agent"];
+const REPO_ROOT_MARKERS = [".git", ".jj"];
 
 type Kind = "file" | "directory" | "missing";
 
@@ -116,7 +117,9 @@ async function workspaceDirs(cwd: string): Promise<string[]> {
   const dirs: string[] = [];
   for (let dir = start; ; dir = dirname(dir)) {
     dirs.push(dir);
-    if ((await kind(join(dir, ".git"), dir)) !== "missing") return dirs;
+    for (const marker of REPO_ROOT_MARKERS) {
+      if ((await kind(join(dir, marker), dir)) !== "missing") return dirs;
+    }
     // Outside a repository agy treats the workspace itself as the project root.
     if (dirname(dir) === dir) return [start];
   }

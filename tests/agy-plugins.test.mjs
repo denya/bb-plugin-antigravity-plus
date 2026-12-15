@@ -128,6 +128,23 @@ test('workspace plugins come from .agents/plugins and .agent/plugins up to the r
   assert.deepEqual(withoutWorkspace.map(entry => entry.path), [join(global, 'skills')]);
 });
 
+test('workspace plugins also resolve up to non-colocated Jujutsu (.jj) repository roots', async t => {
+  const root = tempRoot(t);
+  const { geminiDir, appDataDir } = profile(root);
+  const repo = join(root, 'outer', 'jj-repo');
+  mkdirSync(join(repo, '.jj'), { recursive: true });
+  const cwd = join(repo, 'services', 'api');
+  mkdirSync(cwd, { recursive: true });
+  const atRoot = plugin(join(repo, '.agents', 'plugins', 'at-jj-root'));
+  const aboveRoot = plugin(join(root, 'outer', '.agents', 'plugins', 'above-jj-root'));
+  for (const dir of [atRoot, aboveRoot]) skill(join(dir, 'skills', 'jj'));
+
+  const roots = await resolveAgyPluginSkillRoots({ cwd, geminiDir, appDataDir });
+  assert.deepEqual(paths(roots), [
+    { path: join(atRoot, 'skills'), origin: 'project', shape: 'skills' },
+  ]);
+});
+
 test('outside a repository only the workspace itself holds workspace plugins', async t => {
   const root = tempRoot(t);
   const { geminiDir, appDataDir } = profile(root);
