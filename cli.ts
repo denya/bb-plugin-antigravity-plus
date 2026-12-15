@@ -13,6 +13,7 @@ import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { experimental_hostToolchain } from "@get-bb/plugin-sdk/process";
 import {
+  AGY_ACP_PROXY_EPHEMERAL_DISCOVERY_FLAG,
   AGY_ACP_PROXY_FLAG,
   AGY_ACP_PROXY_STATE_DIR_ENV,
   AGY_ACP_PROXY_THREAD_ID_ENV,
@@ -263,7 +264,11 @@ export function resolveAntigravityLaunchSpec(request: any, proxy?: AgyAcpProxyLa
     const proxyHostFile = resolveProxyLaunchFile(proxy);
     if (!proxyHostFile) continue;
     const threadId = isSafeProxyStateId(params?.threadId) ? params.threadId : undefined;
-    spec.args = [proxyHostFile, AGY_ACP_PROXY_FLAG, spec.command, ...(Array.isArray(spec.args) ? spec.args : [])];
+    const rawArgs = Array.isArray(spec.args) ? spec.args : [];
+    const proxyFlags = method === "model/list" && rawArgs[0] === "acp"
+      ? [AGY_ACP_PROXY_EPHEMERAL_DISCOVERY_FLAG]
+      : [];
+    spec.args = [proxyHostFile, AGY_ACP_PROXY_FLAG, ...proxyFlags, spec.command, ...rawArgs];
     spec.command = process.execPath;
     spec.env = {
       ...spec.env,

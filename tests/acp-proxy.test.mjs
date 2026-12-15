@@ -8,10 +8,12 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { createInterface } from 'node:readline';
 import {
+  AGY_ACP_PROXY_EPHEMERAL_DISCOVERY_FLAG,
   AGY_ACP_PROXY_FLAG,
   AGY_ACP_PROXY_STATE_DIR_ENV,
   AGY_ACP_PROXY_THREAD_ID_ENV,
   AgyAcpProxy,
+  advertiseDelete,
   advertiseFork,
   createInstructionStore,
   createProxyLineHandlers,
@@ -2813,4 +2815,278 @@ test('proxy syncs conversation workspace before forwarding session/resume, sessi
     'toAgent:session/resume:throw-id:/new/d',
   ]);
   assert.ok(logs.some(entry => entry.includes('sqlite busy')));
+});
+
+test('proxy ephemeral discovery advertises session/delete, closes before deleting, rejects wrong ids, disqualifies on active methods, and falls back on close', () => {
+  // 1. Happy path: advertise delete, session/new, session/set_config_option, session/delete -> session/close -> delete callback -> {}.
+  {
+    const events = [];
+    const toClient = [];
+    let closeId;
+    const proxy = new AgyAcpProxy({
+      toAgent: raw => {
+        const msg = JSON.parse(raw);
+        if (msg.method === 'session/close') closeId = msg.id;
+        events.push(`toAgent:${msg.method}:${msg.params?.sessionId ?? ''}`);
+      },
+      toClient: raw => toClient.push(JSON.parse(raw)),
+      store: createInstructionStore(undefined),
+      fork: () => 'unused-fork',
+      deleteEphemeralSession: sessionId => {
+        events.push(`delete:${sessionId}`);
+        return true;
+      },
+    });
+
+    proxy.fromClient(line({ id: 1, method: 'initialize', params: {} }));
+    proxy.fromAgent(line({ id: 1, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } }));
+    assert.deepEqual(toClient.at(-1)?.result?.agentCapabilities?.sessionCapabilities, { fork: {}, delete: {} });
+
+    proxy.fromClient(line({ id: 2, method: 'session/new', params: { cwd: '/w', mcpServers: [] } }));
+    proxy.fromAgent(line({ id: 2, result: { sessionId: 'disc-1' } }));
+
+    // Model-probe config change keeps session eligible for deletion.
+    proxy.fromClient(line({ id: 3, method: 'session/set_config_option', params: { sessionId: 'disc-1', configId: 'model', value: 'm2' } }));
+    proxy.fromAgent(line({ id: 3, result: {} }));
+
+    // Wrong session id and missing session id are rejected without deleting.
+    proxy.fromClient(line({ id: 4, method: 'session/delete', params: { sessionId: 'other-session' } }));
+    assert.equal(toClient.at(-1)?.id, 4);
+    assert.equal(toClient.at(-1)?.error?.code, -32602);
+    proxy.fromClient(line({ id: 5, method: 'session/delete', params: {} }));
+    assert.equal(toClient.at(-1)?.id, 5);
+    assert.equal(toClient.at(-1)?.error?.code, -32602);
+
+    // Matching session/delete closes first, deletes in callback, then replies {}.
+    proxy.fromClient(line({ id: 6, method: 'session/delete', params: { sessionId: 'disc-1' } }));
+    assert.ok(closeId, 'session/delete must send internal session/close before deleting');
+    assert.equal(events.includes('delete:disc-1'), false, 'must wait for session/close reply before deleting');
+    proxy.fromAgent(line({ id: closeId, result: {} }));
+    assert.deepEqual(toClient.at(-1), { jsonrpc: '2.0', id: 6, result: {} });
+    assert.deepEqual(events.slice(-2), ['toAgent:session/close:disc-1', 'delete:disc-1']);
+
+    // Repeat session/delete and fallback cleanup are idempotent no-ops.
+    proxy.fromClient(line({ id: 7, method: 'session/delete', params: { sessionId: 'disc-1' } }));
+    assert.deepEqual(toClient.at(-1), { jsonrpc: '2.0', id: 7, result: {} });
+    assert.equal(proxy.cleanupRemainingEphemeralSession(), false);
+    assert.equal(events.filter(e => e.startsWith('delete:')).length, 1);
+  }
+
+  // 2. When deleteEphemeralSession returns false during session/delete (e.g. file busy), fallback retries on process close.
+  {
+    let attempts = 0;
+    let closeId;
+    const toClient = [];
+    const proxy = new AgyAcpProxy({
+      toAgent: raw => {
+        const msg = JSON.parse(raw);
+        if (msg.method === 'session/close') closeId = msg.id;
+      },
+      toClient: raw => toClient.push(JSON.parse(raw)),
+      store: createInstructionStore(undefined),
+      deleteEphemeralSession: () => {
+        attempts += 1;
+        return attempts >= 2;
+      },
+    });
+    proxy.fromClient(line({ id: 1, method: 'session/new', params: { cwd: '/w', mcpServers: [] } }));
+    proxy.fromAgent(line({ id: 1, result: { sessionId: 'disc-busy' } }));
+    proxy.fromClient(line({ id: 2, method: 'session/delete', params: { sessionId: 'disc-busy' } }));
+    proxy.fromAgent(line({ id: closeId, error: { code: -32601, message: 'unsupported' } }));
+    assert.deepEqual(toClient.at(-1), { jsonrpc: '2.0', id: 2, result: {} });
+    assert.equal(attempts, 1);
+    assert.equal(proxy.cleanupRemainingEphemeralSession(), true, 'fallback cleanup retries after child exits');
+    assert.equal(attempts, 2);
+    assert.equal(proxy.cleanupRemainingEphemeralSession(), false, 'second fallback is a no-op');
+  }
+
+  // 3. Disqualification on active session methods (prompt/resume/load/fork) and second session/new.
+  for (const activeMethod of ['session/prompt', 'session/resume', 'session/load', 'session/fork']) {
+    const deleted = [];
+    const toClient = [];
+    const proxy = new AgyAcpProxy({
+      toAgent: () => {},
+      toClient: raw => toClient.push(JSON.parse(raw)),
+      store: createInstructionStore(undefined),
+      deleteEphemeralSession: id => { deleted.push(id); return true; },
+    });
+    proxy.fromClient(line({ id: 1, method: 'session/new', params: { cwd: '/w', mcpServers: [] } }));
+    proxy.fromAgent(line({ id: 1, result: { sessionId: 'disc-active' } }));
+    const params = activeMethod === 'session/prompt'
+      ? { sessionId: 'disc-active', prompt: [{ type: 'text', text: 'hi' }] }
+      : { sessionId: 'disc-active', cwd: '/w', mcpServers: [] };
+    proxy.fromClient(line({ id: 2, method: activeMethod, params }));
+    proxy.fromClient(line({ id: 3, method: 'session/delete', params: { sessionId: 'disc-active' } }));
+    assert.equal(toClient.at(-1)?.error?.code, -32602, `${activeMethod} must disqualify session/delete`);
+    assert.equal(proxy.cleanupRemainingEphemeralSession(), false, `${activeMethod} must disqualify fallback cleanup`);
+    assert.deepEqual(deleted, []);
+  }
+  {
+    const deleted = [];
+    const toClient = [];
+    const proxy = new AgyAcpProxy({
+      toAgent: () => {},
+      toClient: raw => toClient.push(JSON.parse(raw)),
+      store: createInstructionStore(undefined),
+      deleteEphemeralSession: id => { deleted.push(id); return true; },
+    });
+    proxy.fromClient(line({ id: 1, method: 'session/new', params: { cwd: '/w', mcpServers: [] } }));
+    proxy.fromAgent(line({ id: 1, result: { sessionId: 'disc-first' } }));
+    proxy.fromClient(line({ id: 2, method: 'session/new', params: { cwd: '/w', mcpServers: [] } }));
+    proxy.fromAgent(line({ id: 2, result: { sessionId: 'disc-second' } }));
+    proxy.fromClient(line({ id: 3, method: 'session/delete', params: { sessionId: 'disc-first' } }));
+    assert.equal(toClient.at(-1)?.error?.code, -32602, 'second session/new must disqualify deletion');
+    assert.equal(proxy.cleanupRemainingEphemeralSession(), false);
+    assert.deepEqual(deleted, []);
+  }
+
+  // 4. Fallback cleanup when client closes without sending session/delete (e.g. older BB or timeout).
+  {
+    const deleted = [];
+    const proxy = new AgyAcpProxy({
+      toAgent: () => {},
+      toClient: () => {},
+      store: createInstructionStore(undefined),
+      deleteEphemeralSession: id => { deleted.push(id); return true; },
+    });
+    proxy.fromClient(line({ id: 1, method: 'session/new', params: { cwd: '/w', mcpServers: [] } }));
+    proxy.fromAgent(line({ id: 1, result: { sessionId: 'disc-fallback' } }));
+    assert.equal(proxy.cleanupRemainingEphemeralSession(), true);
+    assert.deepEqual(deleted, ['disc-fallback']);
+    assert.equal(proxy.cleanupRemainingEphemeralSession(), false);
+  }
+
+  // 5. Ordinary (non-ephemeral) proxy never advertises session/delete and forwards session/delete untouched.
+  {
+    const toAgent = [];
+    const toClient = [];
+    const proxy = new AgyAcpProxy({
+      toAgent: raw => toAgent.push(JSON.parse(raw)),
+      toClient: raw => toClient.push(JSON.parse(raw)),
+      store: createInstructionStore(undefined),
+      fork: () => 'fork-id',
+    });
+    proxy.fromClient(line({ id: 1, method: 'initialize', params: {} }));
+    proxy.fromAgent(line({ id: 1, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } }));
+    assert.equal(toClient.at(-1)?.result?.agentCapabilities?.sessionCapabilities?.delete, undefined);
+    proxy.fromClient(line({ id: 2, method: 'session/delete', params: { sessionId: 'real-session' } }));
+    assert.equal(toAgent.at(-1)?.method, 'session/delete');
+    assert.equal(proxy.cleanupRemainingEphemeralSession(), false);
+  }
+
+  // 6. Native sessionCapabilities.delete from a future agy passes through without interception.
+  {
+    const toAgent = [];
+    const toClient = [];
+    const deleted = [];
+    const proxy = new AgyAcpProxy({
+      toAgent: raw => toAgent.push(JSON.parse(raw)),
+      toClient: raw => toClient.push(JSON.parse(raw)),
+      store: createInstructionStore(undefined),
+      deleteEphemeralSession: id => { deleted.push(id); return true; },
+    });
+    proxy.fromClient(line({ id: 1, method: 'initialize', params: {} }));
+    proxy.fromAgent(line({ id: 1, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { delete: {} } } } }));
+    assert.deepEqual(toClient.at(-1)?.result?.agentCapabilities?.sessionCapabilities, { delete: {} });
+    proxy.fromClient(line({ id: 2, method: 'session/new', params: { cwd: '/w', mcpServers: [] } }));
+    proxy.fromAgent(line({ id: 2, result: { sessionId: 'native-del' } }));
+    proxy.fromClient(line({ id: 3, method: 'session/delete', params: { sessionId: 'native-del' } }));
+    assert.equal(toAgent.at(-1)?.method, 'session/delete', 'native session/delete must forward directly to agy');
+    assert.deepEqual(deleted, []);
+  }
+
+  // 7. advertiseDelete helper preserves existing capabilities.
+  const advertised = advertiseDelete({
+    jsonrpc: '2.0',
+    id: 1,
+    result: { agentCapabilities: { loadSession: true, sessionCapabilities: { fork: {} } } },
+  });
+  assert.deepEqual(advertised.result.agentCapabilities.sessionCapabilities, { fork: {}, delete: {} });
+});
+
+test('real host bridge model/list populates known reasoning ladders and cleans up ephemeral zero-step stubs without affecting real threads', { skip: process.platform === 'win32', timeout: 30_000 }, async t => {
+  const agent = fileURLToPath(new URL('./fake-acp-recorder.mjs', import.meta.url));
+  const { root, env } = setupFakeAgy(t, agent);
+  const recordFile = join(root, 'record.jsonl');
+  const conversationsDir = join(env.HOME, '.gemini', 'antigravity-cli', 'conversations');
+  const brainDir = join(env.HOME, '.gemini', 'antigravity-cli', 'brain');
+  const readRecorded = () => readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+  const listDbs = () => {
+    try {
+      return readdirSync(conversationsDir).filter(name => name.endsWith('.db'));
+    } catch {
+      return [];
+    }
+  };
+  const listBrains = () => {
+    try {
+      return readdirSync(brainDir);
+    } catch {
+      return [];
+    }
+  };
+
+  await withHost(
+    { ...env, RECORD_FILE: recordFile, AGY_TEST_MODEL_DISCOVERY: '1' },
+    async ({ call }) => {
+      const modelListParams = {
+        cwd: root,
+        providerOptions: {
+          acpDialect: 'antigravity-plus',
+          acpLaunchSpec: { displayName: 'Fake agy', command: 'agy', args: ['acp', '--disable-telemetry'], env: {} },
+        },
+        envVars: {},
+      };
+
+      // 1. Initial model/list discovers every model with reasoningDiscovery: 'known' and deletes its 0-step stub DB + brain dir.
+      const first = await call('model/list', modelListParams);
+      assert.ok(Array.isArray(first.result?.models), JSON.stringify(first));
+      const byId = new Map(first.result.models.map(m => [m.id, m]));
+      assert.equal(byId.get('gemini-4-neon')?.reasoningDiscovery, 'known');
+      assert.equal(byId.get('gemini-4-neon')?.defaultReasoningEffort, 'high');
+      assert.deepEqual(
+        byId.get('gemini-4-neon')?.supportedReasoningEfforts?.map(e => e.reasoningEffort),
+        ['low', 'medium', 'high', 'xhigh'],
+      );
+      assert.equal(byId.get('claude-opus-5-5')?.reasoningDiscovery, 'known');
+      assert.equal(byId.get('claude-opus-5-5')?.defaultReasoningEffort, 'medium');
+      assert.deepEqual(
+        byId.get('claude-opus-5-5')?.supportedReasoningEfforts?.map(e => e.reasoningEffort),
+        ['low', 'medium', 'high'],
+      );
+      assert.equal(byId.get('gemini-pro-orchestrator-neon')?.reasoningDiscovery, 'known');
+      assert.deepEqual(byId.get('gemini-pro-orchestrator-neon')?.supportedReasoningEfforts, []);
+      assert.equal(byId.get('gpt-oss-120b-medium')?.reasoningDiscovery, 'known');
+      assert.deepEqual(byId.get('gpt-oss-120b-medium')?.supportedReasoningEfforts, []);
+
+      assert.deepEqual(listDbs(), [], 'ephemeral model/list stub .db must be removed before model/list returns');
+      assert.deepEqual(listBrains(), [], 'empty ephemeral model/list brain/<id>/ dir must be removed');
+      const recorded1 = readRecorded();
+      assert.equal(recorded1.some(m => m.method === 'session/close'), true, 'proxy must close agy session before unlinking DB');
+      assert.equal(recorded1.some(m => m.method === 'session/delete'), false, 'synthetic session/delete must not leak to agy');
+      assert.equal(recorded1.some(m => m.method === 'session/set_config_option'), false);
+
+      // 2. Querying model/list with selectedModel for a declared model skips session/set_config_option and still cleans its stub.
+      const second = await call('model/list', { ...modelListParams, selectedModel: 'claude-opus-5-5' });
+      assert.equal(
+        second.result?.models?.find(m => m.id === 'claude-opus-5-5')?.reasoningDiscovery,
+        'known',
+      );
+      assert.deepEqual(listDbs(), [], 'second model/list stub .db must also be removed');
+      assert.deepEqual(listBrains(), [], 'second model/list brain/<id>/ must also be removed');
+      assert.equal(
+        readRecorded().some(m => m.method === 'session/set_config_option'),
+        false,
+        'declared model support must bypass session/set_config_option probing',
+      );
+
+      // 3. Control: a real thread/start keeps its conversation DB and brain dir intact across thread/stop.
+      const started = await call('thread/start', sessionParams(root, 'thr_real_control'));
+      const realSessionId = started.result?.providerThreadId;
+      assert.ok(realSessionId, JSON.stringify(started));
+      await call('thread/stop', { threadId: 'thr_real_control', intent: 'release' });
+      assert.deepEqual(listDbs(), [`${realSessionId}.db`], 'real thread DB must NEVER be deleted by discovery cleanup');
+      assert.deepEqual(listBrains(), [realSessionId], 'real thread brain dir must NEVER be deleted');
+    },
+  );
 });

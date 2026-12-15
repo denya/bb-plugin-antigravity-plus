@@ -26,7 +26,7 @@
  * - Forks only at the tip: the whole history is copied.
  */
 import { randomUUID } from "node:crypto";
-import { cpSync, copyFileSync, existsSync, lstatSync, realpathSync, rmSync, statSync } from "node:fs";
+import { cpSync, copyFileSync, existsSync, lstatSync, readdirSync, realpathSync, rmdirSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, normalize, posix, win32 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -539,4 +539,112 @@ export function syncAgyConversationWorkspace(
   } finally {
     try { db?.close(); } catch { /* Best effort. */ }
   }
+}
+
+const MAX_EMPTY_BRAIN_DEPTH = 4;
+const MAX_EMPTY_BRAIN_DIRS = 32;
+
+function isEnoent(error: unknown): boolean {
+  return error instanceof Error && "code" in error && error.code === "ENOENT";
+}
+
+function unlinkRegularFile(filePath: string): boolean {
+  let st;
+  try {
+    st = lstatSync(filePath);
+  } catch (error) {
+    if (isEnoent(error)) return false;
+    throw error;
+  }
+  if (!st.isFile()) return false;
+  unlinkSync(filePath);
+  return true;
+}
+
+function collectEmptyDirs(dirPath: string, depth: number, postOrder: string[]): boolean {
+  if (depth > MAX_EMPTY_BRAIN_DEPTH || postOrder.length >= MAX_EMPTY_BRAIN_DIRS) return false;
+  let st;
+  try {
+    st = lstatSync(dirPath);
+  } catch {
+    return false;
+  }
+  if (!st.isDirectory()) return false;
+  let entries;
+  try {
+    entries = readdirSync(dirPath, { withFileTypes: true });
+  } catch {
+    return false;
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) return false;
+    if (!collectEmptyDirs(join(dirPath, entry.name), depth + 1, postOrder)) return false;
+  }
+  if (postOrder.length >= MAX_EMPTY_BRAIN_DIRS) return false;
+  postOrder.push(dirPath);
+  return true;
+}
+
+function removeEmptyDirectoryTree(dirPath: string): void {
+  const postOrder: string[] = [];
+  if (!collectEmptyDirs(dirPath, 0, postOrder)) return;
+  for (const dir of postOrder) {
+    try {
+      rmdirSync(dir);
+    } catch {
+      return;
+    }
+  }
+}
+
+/**
+ * Removes a verified zero-step ephemeral discovery conversation (`conversations/<id>.db`,
+ * its WAL/SHM sidecars, annotation, and an empty `brain/<id>/` directory tree).
+ * Fails closed without deleting anything when the DB has steps, lacks a `steps` table,
+ * or is a symlink, and leaves `brain/<id>/` untouched if any file or symlink exists inside it.
+ */
+export function cleanupEphemeralDiscoverySession(
+  appDataDir: string,
+  sessionId: string,
+  Database: SqliteDatabaseClass,
+  log: (message: string) => void = () => {},
+): boolean {
+  if (!UUID_PATTERN.test(sessionId)) return false;
+  const dbPath = join(appDataDir, "conversations", `${sessionId}.db`);
+  try {
+    if (!lstatSync(dbPath).isFile()) return false;
+  } catch {
+    return false;
+  }
+  let db: SqliteDatabase | undefined;
+  try {
+    db = new Database(dbPath);
+    db.exec("PRAGMA busy_timeout = 500");
+    db.exec("PRAGMA query_only = ON");
+    const hasStepsTable = db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'steps'")
+      .all();
+    if (hasStepsTable.length === 0) return false;
+    const rows = db.prepare("SELECT count(*) AS count FROM steps").all();
+    if (rows.length !== 1) return false;
+    const count = rows[0]?.count;
+    if (typeof count !== "number" && typeof count !== "bigint") return false;
+    if (Number(count) !== 0) return false;
+  } catch (error) {
+    log(`could not verify empty discovery conversation ${sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+    return false;
+  } finally {
+    try { db?.close(); } catch { /* Best effort. */ }
+  }
+  try {
+    if (!unlinkRegularFile(dbPath)) return false;
+  } catch (error) {
+    log(`could not remove ephemeral discovery conversation ${sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+    return false;
+  }
+  for (const extra of [`${dbPath}-wal`, `${dbPath}-shm`, join(appDataDir, "annotations", `${sessionId}.pbtxt`)]) {
+    try { unlinkRegularFile(extra); } catch { /* Best effort. */ }
+  }
+  try { removeEmptyDirectoryTree(join(appDataDir, "brain", sessionId)); } catch { /* Best effort. */ }
+  return true;
 }

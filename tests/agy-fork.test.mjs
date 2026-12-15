@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
+  cleanupEphemeralDiscoverySession,
   forkAgyConversation,
   resolveAgyAppDataDir,
   rewriteTrajectoryMetadataWorkspace,
@@ -312,5 +313,109 @@ test('syncAgyConversationWorkspace updates SQLite safely under concurrent reader
     const symlinkDb = join(app, 'conversations', `${OTHER}.db`);
     symlinkSync(dbPath, symlinkDb);
     assert.equal(syncAgyConversationWorkspace(app, OTHER, extra, DatabaseSync), false, 'symlinked conversation DB must be rejected');
+  }
+});
+
+function createDiscoveryStub(app, id, { stepCount = 0, includeStepsTable = true, withSidecars = true, withAnnotation = true, brainFiles = [] } = {}) {
+  mkdirSync(join(app, 'conversations'), { recursive: true });
+  mkdirSync(join(app, 'brain', id, '.user_uploaded'), { recursive: true });
+  mkdirSync(join(app, 'brain', id, 'scratch'), { recursive: true });
+  for (const rel of brainFiles) {
+    const full = join(app, 'brain', id, rel);
+    writeFileSync(full, 'user artifact');
+  }
+  if (withAnnotation) {
+    mkdirSync(join(app, 'annotations'), { recursive: true });
+    writeFileSync(join(app, 'annotations', `${id}.pbtxt`), 'title:""');
+  }
+  const dbPath = join(app, 'conversations', `${id}.db`);
+  const db = new DatabaseSync(dbPath);
+  db.exec('PRAGMA journal_mode = WAL');
+  db.exec('CREATE TABLE trajectory_meta (trajectory_id text, cascade_id text)');
+  if (includeStepsTable) {
+    db.exec('CREATE TABLE steps (idx integer PRIMARY KEY, note text)');
+    for (let i = 0; i < stepCount; i += 1) {
+      db.prepare('INSERT INTO steps VALUES (?, ?)').run(i, `step-${i}`);
+    }
+  }
+  db.close();
+  if (withSidecars) {
+    writeFileSync(`${dbPath}-wal`, '');
+    writeFileSync(`${dbPath}-shm`, '');
+  }
+  return dbPath;
+}
+
+test('cleanupEphemeralDiscoverySession removes verified zero-step discovery stubs and empty brain dirs idempotently', t => {
+  const app = mkdtempSync(join(tmpdir(), 'agy-cleanup-empty-'));
+  t.after(() => rmSync(app, { recursive: true, force: true }));
+  const dbPath = createDiscoveryStub(app, SOURCE, { stepCount: 0 });
+  const brainDir = join(app, 'brain', SOURCE);
+  const annotation = join(app, 'annotations', `${SOURCE}.pbtxt`);
+
+  assert.equal(cleanupEphemeralDiscoverySession(app, SOURCE, DatabaseSync), true);
+  assert.equal(existsSync(dbPath), false, 'zero-step stub .db must be removed');
+  assert.equal(existsSync(`${dbPath}-wal`), false, 'stub -wal sidecar must be removed');
+  assert.equal(existsSync(`${dbPath}-shm`), false, 'stub -shm sidecar must be removed');
+  assert.equal(existsSync(annotation), false, 'stub annotation must be removed');
+  assert.equal(existsSync(brainDir), false, 'empty brain/<id>/ tree must be removed');
+
+  assert.equal(cleanupEphemeralDiscoverySession(app, SOURCE, DatabaseSync), false, 'repeat cleanup is an idempotent no-op');
+});
+
+test('cleanupEphemeralDiscoverySession fails closed on non-empty conversations, unknown schemas, missing DBs, non-empty brain dirs, and symlinks', t => {
+  const app = mkdtempSync(join(tmpdir(), 'agy-cleanup-guard-'));
+  t.after(() => rmSync(app, { recursive: true, force: true }));
+
+  const activeDb = createDiscoveryStub(app, SOURCE, { stepCount: 1 });
+  assert.equal(cleanupEphemeralDiscoverySession(app, SOURCE, DatabaseSync), false, 'conversation with steps must never be deleted');
+  assert.equal(existsSync(activeDb), true);
+  assert.equal(existsSync(join(app, 'brain', SOURCE)), true);
+
+  const schemaLessDb = createDiscoveryStub(app, OTHER, { includeStepsTable: false });
+  assert.equal(cleanupEphemeralDiscoverySession(app, OTHER, DatabaseSync), false, 'DB missing steps table must fail closed');
+  assert.equal(existsSync(schemaLessDb), true);
+  assert.equal(existsSync(join(app, 'brain', OTHER)), true);
+
+  assert.equal(cleanupEphemeralDiscoverySession(app, '../escape', DatabaseSync), false, 'non-UUID id must fail closed');
+
+  const orphanBrainId = '22222222-3333-4444-8555-666666666666';
+  mkdirSync(join(app, 'brain', orphanBrainId, 'scratch'), { recursive: true });
+  assert.equal(cleanupEphemeralDiscoverySession(app, orphanBrainId, DatabaseSync), false, 'missing DB must not remove brain dir');
+  assert.equal(existsSync(join(app, 'brain', orphanBrainId, 'scratch')), true);
+
+  const artifactDb = createDiscoveryStub(app, NEW, { stepCount: 0, brainFiles: ['scratch/notes.md'] });
+  assert.equal(cleanupEphemeralDiscoverySession(app, NEW, DatabaseSync), true, 'zero-step DB removes even when brain holds files');
+  assert.equal(existsSync(artifactDb), false);
+  assert.equal(existsSync(join(app, 'brain', NEW, 'scratch', 'notes.md')), true, 'non-empty brain artifact must be preserved');
+  assert.equal(existsSync(join(app, 'brain', NEW, '.user_uploaded')), true, 'sibling empty brain subdir must stay intact all-or-nothing');
+
+  if (process.platform !== 'win32') {
+    const symlinkId = '33333333-4444-4555-8666-777777777777';
+    const targetDb = createDiscoveryStub(app, '44444444-5555-4666-8777-888888888888', { stepCount: 0 });
+    const symlinkDb = join(app, 'conversations', `${symlinkId}.db`);
+    symlinkSync(targetDb, symlinkDb);
+    assert.equal(cleanupEphemeralDiscoverySession(app, symlinkId, DatabaseSync), false, 'symlinked .db must be refused');
+    assert.equal(existsSync(targetDb), true, 'target of symlinked .db must stay intact');
+
+    const symlinkBrainId = '55555555-6666-4777-8888-999999999999';
+    const externalDir = join(app, 'external-dir');
+    mkdirSync(externalDir, { recursive: true });
+    const symlinkBrainDb = createDiscoveryStub(app, symlinkBrainId, { stepCount: 0 });
+    symlinkSync(externalDir, join(app, 'brain', symlinkBrainId, 'linked'));
+    assert.equal(cleanupEphemeralDiscoverySession(app, symlinkBrainId, DatabaseSync), true);
+    assert.equal(existsSync(symlinkBrainDb), false);
+    assert.equal(existsSync(join(app, 'brain', symlinkBrainId, 'linked')), true, 'brain dir with symlink must stay untouched');
+    assert.equal(existsSync(externalDir), true, 'symlink target dir must stay untouched');
+
+    const symlinkRootId = '66666666-7777-4888-8999-aaaaaaaaaaaa';
+    const emptyExternalDir = join(app, 'empty-external-dir');
+    mkdirSync(emptyExternalDir, { recursive: true });
+    const symlinkRootDb = createDiscoveryStub(app, symlinkRootId, { stepCount: 0 });
+    rmSync(join(app, 'brain', symlinkRootId), { recursive: true, force: true });
+    symlinkSync(emptyExternalDir, join(app, 'brain', symlinkRootId));
+    assert.equal(cleanupEphemeralDiscoverySession(app, symlinkRootId, DatabaseSync), true);
+    assert.equal(existsSync(symlinkRootDb), false);
+    assert.equal(existsSync(emptyExternalDir), true, 'symlinked brain root target must stay untouched');
   }
 });

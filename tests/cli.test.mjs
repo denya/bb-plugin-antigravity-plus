@@ -5,6 +5,7 @@ import { chmodSync, existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync,
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { resolveAntigravityCommand, resolveAntigravityLaunchSpec } from '../cli.ts';
+import { AGY_ACP_PROXY_EPHEMERAL_DISCOVERY_FLAG, AGY_ACP_PROXY_FLAG } from '../acp-proxy.ts';
 import { readAntigravityProviderUsage } from '../usage.ts';
 
 test('Windows installer location works without agy on PATH for launch and usage', { skip: process.platform !== 'win32' }, async () => {
@@ -294,3 +295,44 @@ test('the stable proxy copy tracks its artifact, replaces symlinks, keeps fresh 
 function statMode(path) {
   return statSync(path).mode & 0o777;
 }
+
+test('resolveAntigravityLaunchSpec passes --ephemeral-discovery only for model/list ACP launches', () => {
+  const proxy = { hostFile: '/tmp/host.mjs', stateDir: '/tmp/state' };
+
+  const modelListSpec = { command: 'agy', args: ['acp', '--disable-telemetry'], env: {} };
+  resolveAntigravityLaunchSpec(
+    { method: 'model/list', params: { providerOptions: { acpLaunchSpec: modelListSpec } } },
+    proxy,
+  );
+  assert.equal(modelListSpec.command, process.execPath);
+  assert.deepEqual(modelListSpec.args.slice(0, 3), [
+    '/tmp/host.mjs',
+    AGY_ACP_PROXY_FLAG,
+    AGY_ACP_PROXY_EPHEMERAL_DISCOVERY_FLAG,
+  ]);
+  assert.equal(modelListSpec.args[4], 'acp');
+
+  for (const method of ['thread/start', 'thread/resume', 'thread/fork', 'turn/start', 'provider/health']) {
+    const spec = { command: 'agy', args: ['acp', '--disable-telemetry'], env: {} };
+    resolveAntigravityLaunchSpec(
+      { method, params: { options: { providerOptions: { acpLaunchSpec: spec } } } },
+      proxy,
+    );
+    assert.equal(
+      spec.args.includes(AGY_ACP_PROXY_EPHEMERAL_DISCOVERY_FLAG),
+      false,
+      `${method} must never enable ephemeral discovery cleanup`,
+    );
+  }
+
+  const nonAcpSpec = { command: 'agy', args: ['--version'], env: {} };
+  resolveAntigravityLaunchSpec(
+    { method: 'model/list', params: { providerOptions: { acpLaunchSpec: nonAcpSpec } } },
+    proxy,
+  );
+  assert.equal(
+    nonAcpSpec.args.includes(AGY_ACP_PROXY_EPHEMERAL_DISCOVERY_FLAG),
+    false,
+    'non-ACP model/list launch must not pass --ephemeral-discovery',
+  );
+});

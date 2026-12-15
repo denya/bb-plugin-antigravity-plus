@@ -68,7 +68,13 @@ import { existsSync, lstatSync, readdirSync, rmSync, unlinkSync, utimesSync } fr
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { atomicWriteFile, BoundedMap, readBoundedRegularFile, readNewlineLines, sanitizeSubprocessEnv } from "./runtime-primitives.ts";
-import { forkAgyConversation, resolveAgyAppDataDir, syncAgyConversationWorkspace, type SqliteDatabaseClass } from "./agy-fork.ts";
+import {
+  cleanupEphemeralDiscoverySession,
+  forkAgyConversation,
+  resolveAgyAppDataDir,
+  syncAgyConversationWorkspace,
+  type SqliteDatabaseClass,
+} from "./agy-fork.ts";
 import { BB_ANTIGRAVITY_AUTH_STATE_ENV, readAgyAuthStateStamp } from "./auth-state.ts";
 import { readNewSwarmBoardMessages, readSwarmWorkerConversationIds } from "./swarm-board.ts";
 import {
@@ -79,6 +85,7 @@ import {
 } from "./swarm-view.ts";
 
 export const AGY_ACP_PROXY_FLAG = "--agy-acp-proxy";
+export const AGY_ACP_PROXY_EPHEMERAL_DISCOVERY_FLAG = "--ephemeral-discovery";
 export const AGY_ACP_PROXY_STATE_DIR_ENV = "BB_AGY_ACP_PROXY_STATE_DIR";
 export const AGY_ACP_PROXY_THREAD_ID_ENV = "BB_AGY_ACP_PROXY_THREAD_ID";
 /** Troubleshooting switch: `0` connects bb to `agy acp` without the proxy's changes. */
@@ -836,6 +843,8 @@ export interface AgyAcpProxyOptions {
   fork?(sourceSessionId: string): string;
   /** Syncs a conversation's persisted primary workspace directory before session/resume or session/load. */
   syncWorkspace?(sessionId: string, cwd: string): void;
+  /** Removes a verified zero-step ephemeral discovery session created during `model/list`. */
+  deleteEphemeralSession?(sessionId: string): boolean;
   log?(message: string): void;
 }
 
@@ -846,6 +855,10 @@ export class AgyAcpProxy {
   private readonly restoreRequests = new Set<unknown>();
   private readonly cancelledSessions = new Set<string>();
   private nativeFork = false;
+  private nativeDelete = false;
+  private ephemeralSessionId: string | undefined;
+  private ephemeralDisqualified = false;
+  private ephemeralCleaned = false;
   private launchInstructions: string | undefined;
   private readonly requireRestore: boolean;
   private restoreFailedMessage: string | undefined;
@@ -890,7 +903,7 @@ export class AgyAcpProxy {
       const params: Json = message.params && typeof message.params === "object" ? message.params : {};
       switch (message.method) {
         case "initialize":
-          if (this.options.fork) this.initializeRequests.add(message.id);
+          if (this.options.fork || this.options.deleteEphemeralSession) this.initializeRequests.add(message.id);
           break;
         case "session/new":
           if (this.requireRestore) {
@@ -912,6 +925,7 @@ export class AgyAcpProxy {
           });
           break;
         case "session/fork": {
+          this.disqualifyEphemeralSession();
           if (this.options.fork && !this.nativeFork) return this.forkSession(message, params);
           const sourceId = typeof params.sessionId === "string" ? params.sessionId : undefined;
           const explicit = readSystemPromptAppend(params._meta);
@@ -930,11 +944,17 @@ export class AgyAcpProxy {
           }
           break;
         }
+        case "session/delete":
+          if (this.options.deleteEphemeralSession && !this.nativeDelete) {
+            return this.deleteEphemeralSession(message, params);
+          }
+          break;
         case "session/close":
           if (typeof params.sessionId === "string") this.clearSession(params.sessionId);
           break;
         case "session/load":
         case "session/resume":
+          this.disqualifyEphemeralSession();
           if (typeof params.sessionId === "string") {
             this.seedSwarmBoardCursor(params.sessionId, true);
             if (typeof params.cwd === "string") this.syncWorkspace(params.sessionId, params.cwd);
@@ -942,6 +962,7 @@ export class AgyAcpProxy {
           if (this.requireRestore) this.restoreRequests.add(message.id);
           return this.options.toAgent(this.reapplyInstructions(message, params) ?? line);
         case "session/prompt": {
+          this.disqualifyEphemeralSession();
           const promptSessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
           if (promptSessionId) {
             this.cancelledSessions.delete(promptSessionId);
@@ -1054,11 +1075,13 @@ export class AgyAcpProxy {
             : JSON.stringify(message.error);
       }
       if (this.initializeRequests.delete(message.id) && message.result) {
-        if (message.result?.agentCapabilities?.sessionCapabilities?.fork !== undefined) {
-          this.nativeFork = true;
-          return this.options.toClient(line);
-        }
-        return this.options.toClient(JSON.stringify(advertiseFork(message)));
+        const sessionCaps = message.result?.agentCapabilities?.sessionCapabilities;
+        if (sessionCaps?.fork !== undefined) this.nativeFork = true;
+        if (sessionCaps?.delete !== undefined) this.nativeDelete = true;
+        let out = message;
+        if (this.options.fork && !this.nativeFork) out = advertiseFork(out);
+        if (this.options.deleteEphemeralSession && !this.nativeDelete) out = advertiseDelete(out);
+        return this.options.toClient(out === message ? line : JSON.stringify(out));
       }
       const context = this.newSessionRequests.get(message.id);
       if (context) {
@@ -1068,10 +1091,68 @@ export class AgyAcpProxy {
           this.sessions.set(sessionId, { cwd: context.cwd, mcpServers: context.mcpServers });
           this.seedSwarmBoardCursor(sessionId, context.isFork === true);
           if (context.instructions !== undefined) this.options.store.set(sessionId, context.instructions);
+          if (this.options.deleteEphemeralSession && !context.isFork && !this.ephemeralDisqualified) {
+            if (this.ephemeralSessionId === undefined) {
+              this.ephemeralSessionId = sessionId;
+            } else {
+              this.disqualifyEphemeralSession();
+            }
+          }
         }
       }
     }
     this.options.toClient(line);
+  }
+
+  /** Fallback cleanup when an ephemeral discovery connection closes without completing `session/delete`. */
+  cleanupRemainingEphemeralSession(): boolean {
+    if (!this.options.deleteEphemeralSession || this.ephemeralDisqualified || this.ephemeralCleaned) {
+      return false;
+    }
+    const sessionId = this.ephemeralSessionId;
+    if (!sessionId) return false;
+    this.ephemeralCleaned = true;
+    try {
+      return this.options.deleteEphemeralSession(sessionId);
+    } catch (error) {
+      this.options.log?.(`could not remove ephemeral discovery session ${sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
+  }
+
+  private disqualifyEphemeralSession(): void {
+    this.ephemeralDisqualified = true;
+    this.ephemeralSessionId = undefined;
+  }
+
+  private deleteEphemeralSession(message: Json, params: Json): void {
+    const reply = (body: Json) => this.options.toClient(JSON.stringify({ jsonrpc: "2.0", id: message.id, ...body }));
+    const sessionId = params.sessionId;
+    if (typeof sessionId !== "string" || sessionId.length === 0) {
+      return reply({ error: { code: -32602, message: "session/delete needs a sessionId" } });
+    }
+    if (this.ephemeralDisqualified || this.ephemeralSessionId !== sessionId) {
+      return reply({ error: { code: -32602, message: "session/delete is only allowed for the current ephemeral discovery session" } });
+    }
+    if (this.ephemeralCleaned) {
+      return reply({ result: {} });
+    }
+    this.clearSession(sessionId);
+    this.request("session/close", { sessionId }, response => {
+      if (response.error) {
+        this.options.log?.(`session/close before discovery cleanup failed for ${sessionId}: ${JSON.stringify(response.error)}`);
+      }
+      if (!this.ephemeralDisqualified && this.ephemeralSessionId === sessionId && !this.ephemeralCleaned) {
+        try {
+          if (this.options.deleteEphemeralSession!(sessionId)) {
+            this.ephemeralCleaned = true;
+          }
+        } catch (error) {
+          this.options.log?.(`could not remove ephemeral discovery session ${sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      reply({ result: {} });
+    });
   }
 
   private clearSession(sessionId: string): void {
@@ -1424,6 +1505,15 @@ export function advertiseFork(response: Json): Json {
   return { ...response, result: { ...result, agentCapabilities: { ...capabilities, sessionCapabilities: session } } };
 }
 
+/** Adds session/delete to an initialize result's session capabilities. */
+export function advertiseDelete(response: Json): Json {
+  const result = response.result ?? {};
+  const capabilities = result.agentCapabilities ?? {};
+  if (capabilities.sessionCapabilities?.delete !== undefined) return response;
+  const session = { ...(capabilities.sessionCapabilities ?? {}), delete: {} };
+  return { ...response, result: { ...result, agentCapabilities: { ...capabilities, sessionCapabilities: session } } };
+}
+
 function parse(line: string): Json | undefined {
   try {
     const value = JSON.parse(line);
@@ -1524,6 +1614,7 @@ const GUARDED_CLIENT_METHODS = new Set<string>([
   ...MCP_SESSION_METHODS,
   "session/prompt",
   "session/close",
+  "session/delete",
 ]);
 
 /** Wraps proxy line handlers so guarded client failures fail closed and internal responses never leak. */
@@ -1576,7 +1667,13 @@ export function createProxyLineHandlers(options: {
 
 /** Runs the proxy as this process: argv is the agy command and its arguments. */
 export async function runAgyAcpProxy(argv: string[]): Promise<void> {
-  const [command, ...args] = argv;
+  let ephemeralDiscovery = false;
+  let rest = argv;
+  if (rest[0] === AGY_ACP_PROXY_EPHEMERAL_DISCOVERY_FLAG) {
+    ephemeralDiscovery = true;
+    rest = rest.slice(1);
+  }
+  const [command, ...args] = rest;
   const log = (message: string) => process.stderr.write(`agy-acp-proxy: ${message}\n`);
   if (!command) {
     log("missing agy command");
@@ -1585,12 +1682,14 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
   const disabled = process.env[AGY_ACP_PROXY_SWITCH_ENV] === "0";
   if (!disabled) touchProxyHostCopy(process.argv[1]);
   const Database = disabled ? undefined : await loadSqlite();
-  if (!Database && !disabled) log("node:sqlite is unavailable in this Node.js; fallback session/fork and workspace directory sync are disabled");
+  if (!Database && !disabled) {
+    log("node:sqlite is unavailable in this Node.js; fallback session/fork, workspace directory sync, and discovery cleanup are disabled");
+  }
   const appDataDir = resolveAgyAppDataDir(args);
   const stateDir = process.env[AGY_ACP_PROXY_STATE_DIR_ENV] || undefined;
   const threadId = process.env[AGY_ACP_PROXY_THREAD_ID_ENV] || undefined;
-  const pendingLaunch = disabled ? {} : consumePendingLaunch(stateDir, threadId, log);
-  if (stateDir && !disabled) setImmediate(() => pruneInstructionStore(stateDir, appDataDir));
+  const pendingLaunch = disabled || ephemeralDiscovery ? {} : consumePendingLaunch(stateDir, threadId, log);
+  if (stateDir && !disabled && !ephemeralDiscovery) setImmediate(() => pruneInstructionStore(stateDir, appDataDir));
   const childEnv = sanitizeSubprocessEnv();
   const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"], env: childEnv, shell: false, windowsHide: true });
   // Hold agy's stderr until it answers (or briefly), so an outdated-CLI explanation can lead the error bb shows.
@@ -1610,21 +1709,24 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
     toAgentRaw(out);
   };
   const toClient = (line: string) => { process.stdout.write(`${line}\n`); };
-  const proxy = disabled ? { fromClient: toAgent, fromAgent: toClient } : new AgyAcpProxy({
+  const proxy = disabled ? null : new AgyAcpProxy({
     toAgent,
     toClient,
-    store: createInstructionStore(stateDir, appDataDir, log),
+    store: createInstructionStore(ephemeralDiscovery ? undefined : stateDir, appDataDir, log),
     appDataDir,
     ...(pendingLaunch.instructions !== undefined ? { launchInstructions: pendingLaunch.instructions } : {}),
     ...(pendingLaunch.requireRestore ? { requireRestore: true } : {}),
-    ...(Database ? {
+    ...(Database && ephemeralDiscovery ? {
+      deleteEphemeralSession: (sessionId: string) => cleanupEphemeralDiscoverySession(appDataDir, sessionId, Database, log),
+    } : {}),
+    ...(Database && !ephemeralDiscovery ? {
       fork: (sourceId: string) => forkAgyConversation(appDataDir, sourceId, Database, undefined, log),
       syncWorkspace: (sessionId: string, cwd: string) => { syncAgyConversationWorkspace(appDataDir, sessionId, cwd, Database, log); },
     } : {}),
     log,
   });
   const handlers = createProxyLineHandlers({
-    proxy,
+    proxy: proxy ?? { fromClient: toAgent, fromAgent: toClient },
     requireRestore: pendingLaunch.requireRestore === true,
     toAgentRaw,
     toClient,
@@ -1645,6 +1747,7 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
     process.exit(127);
   });
   child.on("close", (code, signal) => {
+    proxy?.cleanupRemainingEphemeralSession();
     if (!answered && code !== 0 && held) {
       const outdated = describeOutdatedAgy(command, () => execFileSync(command, ["--version"], { encoding: "utf8", timeout: 10_000, env: childEnv, windowsHide: true }));
       if (outdated) process.stderr.write(`${outdated}\n`);
