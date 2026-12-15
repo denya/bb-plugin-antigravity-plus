@@ -1296,7 +1296,14 @@ export function classifyToolCall(event: AcpToolUpdateEvent): AcpDialectToolClass
         pending = "Switching swarm model";
         completed = "Switched swarm model";
         glyph = "Bot";
-        cardTitle = name && model ? `${name} -> ${model}` : model ? `Switch model to ${model}` : "Switch swarm model";
+        const targetLabel = name?.toLowerCase() === "all" ? "All workers" : name;
+        cardTitle = targetLabel && model
+          ? `${targetLabel} -> ${model}`
+          : model
+            ? `Switch model to ${model}`
+            : targetLabel
+              ? `Switch ${targetLabel}`
+              : "Switch swarm model";
       } else if (action) {
         cardTitle = `Swarm ${action}`;
       }

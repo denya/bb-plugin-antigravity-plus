@@ -95,10 +95,13 @@ resumes, forks, changes accounts, or shuts down.
   cards. Let the
   compiler check `dialect.ts`, `builtin-provider.ts`, and `auto-compaction.ts`
   without `as any`.
-- `auto-compaction.ts` owns the single incremental `transcript.jsonl` reader,
-  emitting both automatic compaction cards (`CHECKPOINT`) and BB native `usage`
-  deltas (`PLANNER_RESPONSE` with `status: "DONE"`, summed with SDK
-  `addTokenUsage` and reset on `session.reset`) without double-reading the file.
+- `auto-compaction.ts` owns the single incremental `transcript.jsonl` reader
+  and the per-thread `UsageSource` state machine (`probing -> native | transcript`,
+  reset on `session.reset` and `bindProviderThread`), emitting automatic
+  compaction cards (`CHECKPOINT`) always while deferring `kind: "usage"` deltas
+  to native BB SDK `emitPromptTokenUsage` (`agy 1.5.31+` `result.usage`) when
+  observed and falling back to completed `PLANNER_RESPONSE` token counts on
+  older BB or CLI releases without double-reading the file.
 - `acp-proxy.ts` owns restore, fork, instruction persistence and refresh
   (capturing `session/new` `_meta` instructions and falling back to
   `<system_instructions>` lifting), workspace directory sync via
@@ -109,7 +112,7 @@ resumes, forks, changes accounts, or shuts down.
   teardown through `clearSession()`. `profile-bindings.ts` binds the BB thread
   and sessions to their local profile.
 - `agy-plugins.ts` owns the `agy` plugin layout (manifest locations, `skills` entries,
-  `config.json` enablement) and answers `resolveNativeRoots` through `host.ts`. Keep
+  `config.json` enablement, and `.git`/`.jj` repository-root discovery) and answers `resolveNativeRoots` through `host.ts`. Keep
   the native roots contract out of `swarm-contract.ts`: `app.tsx` bundles it for the
   browser.
 - `builtin-provider.ts` is browser-safe (no `node:*` imports) and owns the

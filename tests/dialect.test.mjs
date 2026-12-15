@@ -960,6 +960,31 @@ test('classifyToolCall formats Antigravity swarm tools cleanly', () => {
   });
   assert.equal(waitCard.presentation.label.completed, 'Resumed from swarm board');
   assert.equal(waitCard.presentation.title, 'Wait for swarm updates');
+
+  const modelAllCard = classifyToolCall({
+    toolCallId: 'swarm_6',
+    sessionUpdate: 'tool_call',
+    title: 'swarm',
+    rawInput: { action: 'model', name: 'all', model: 'gemini-4-hydrogen-high' },
+  });
+  assert.equal(modelAllCard.presentation.label.completed, 'Switched swarm model');
+  assert.equal(modelAllCard.presentation.title, 'All workers -> gemini-4-hydrogen-high');
+
+  const modelGroupCard = classifyToolCall({
+    toolCallId: 'swarm_7',
+    sessionUpdate: 'tool_call',
+    title: 'swarm',
+    rawInput: { action: 'model', name: 'audit', model: 'claude-sonnet-5-5-high' },
+  });
+  assert.equal(modelGroupCard.presentation.title, 'audit -> claude-sonnet-5-5-high');
+
+  const modelSelfCard = classifyToolCall({
+    toolCallId: 'swarm_8',
+    sessionUpdate: 'tool_call',
+    title: 'swarm',
+    rawInput: { action: 'model', model: 'gemini-4-neon-xhigh' },
+  });
+  assert.equal(modelSelfCard.presentation.title, 'Switch model to gemini-4-neon-xhigh');
 });
 
 test('only safe integers are accepted as command exit codes', () => {

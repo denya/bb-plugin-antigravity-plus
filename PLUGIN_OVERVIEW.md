@@ -1,4 +1,4 @@
-As of BB 0.52 (and `agy` 1.5.29), BB's built-in Antigravity ACP handles basic chat, `/compact`, `low` through `xhigh` reasoning, basic quotas, and forking, then leaves gaps in daily work. Token counts, quota/5xx retries, Auto, `/plan`, live checklists, `max` reasoning, and question cards are missing, instructions go stale on reload, and `/swarm` prints a dead `alt+s` hint.
+As of BB 0.52 (and `agy` 1.5.31), BB's built-in Antigravity ACP handles basic chat, `/compact`, `low` through `xhigh` reasoning, basic quotas, turn usage, and forking, then leaves gaps in daily work. Quota/5xx retries, Auto, `/plan`, live checklists, `max` reasoning, and question cards are missing, instructions go stale on reload, and `/swarm` prints a dead `alt+s` hint.
 
 Antigravity Provider + closes those gaps on your existing `agy` login, with no extra API keys. It installs side by side under `antigravity-plus` without touching existing threads, lets you hide built-in Antigravity in Plugin Settings, and never reads your credentials or keychain.
 
@@ -24,4 +24,4 @@ Antigravity Provider + closes those gaps on your existing `agy` login, with no e
 
 **Accept edits** asks on non-edit requests, **Auto** escalates edge cases, **Full access** approves all requests, and `/plan` is guidance only. New threads inherit your [Antigravity CLI sandbox](https://antigravity.google/docs/sandbox/?tab=cli) unless toggled on.
 
-Requires BB 0.50+, Node.js 22+, and signed-in `agy` 1.5.0+ on macOS, Linux, or Windows (verified up to BB 0.52 and `agy` 1.5.29; `1.5.4+` for Auto, `1.5.14+` for `/compact`, `1.5.18+` for `ask_question`, `1.5.23+` for native `session/fork`). Forks at the latest message only. Mid-thread rewind, message editing, service tiers, and archive or rename sync are unavailable.
+Requires BB 0.50+, Node.js 22+, and signed-in `agy` 1.5.0+ on macOS, Linux, or Windows (verified up to BB 0.52 and `agy` 1.5.31; `1.5.4+` for Auto, `1.5.14+` for `/compact`, `1.5.18+` for `ask_question`, `1.5.23+` for native `session/fork`). Forks at the latest message only. Mid-thread rewind, message editing, service tiers, and archive or rename sync are unavailable.
