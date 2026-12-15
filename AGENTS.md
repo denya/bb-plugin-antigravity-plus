@@ -85,7 +85,8 @@ resumes, forks, changes accounts, or shuts down.
   `bb_call_tool`), exports `antigravityModelSupportFromSessionModels` as
   `modelSupportFromSessionModels` so `session/new` `models.availableModels`
   populates every model's reasoning ladder (`reasoningDiscovery: "known"`) on
-  the initial discovery call without per-model cache-bypass probes, unwraps deferred `bb-bridge` `bb_call_tool` and
+  the initial discovery call without per-model cache-bypass probes, unwraps
+  deferred `bb-bridge` `bb_call_tool` and
   `bb_search_tools` calls into native BB tool cards with surrogate-safe 64 KiB
   preview truncation and `data:image` scrubbing, exposes `systemPromptParams`
   for direct `session/new` system prompt delivery when `agy` advertises

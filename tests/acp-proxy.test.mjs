@@ -3026,6 +3026,7 @@ test('real host bridge model/list populates known reasoning ladders and cleans u
     }
   };
 
+  let realSessionId;
   await withHost(
     { ...env, RECORD_FILE: recordFile, AGY_TEST_MODEL_DISCOVERY: '1' },
     async ({ call }) => {
@@ -3080,13 +3081,71 @@ test('real host bridge model/list populates known reasoning ladders and cleans u
         'declared model support must bypass session/set_config_option probing',
       );
 
-      // 3. Control: a real thread/start keeps its conversation DB and brain dir intact across thread/stop.
+      // 3. Control: a real thread/start keeps its conversation DB and brain dir intact across thread/stop and bridge exit.
       const started = await call('thread/start', sessionParams(root, 'thr_real_control'));
-      const realSessionId = started.result?.providerThreadId;
+      realSessionId = started.result?.providerThreadId;
       assert.ok(realSessionId, JSON.stringify(started));
       await call('thread/stop', { threadId: 'thr_real_control', intent: 'release' });
       assert.deepEqual(listDbs(), [`${realSessionId}.db`], 'real thread DB must NEVER be deleted by discovery cleanup');
       assert.deepEqual(listBrains(), [realSessionId], 'real thread brain dir must NEVER be deleted');
     },
   );
+  // Wait briefly after bridge shutdown so any detached proxy child exits before asserting the real thread DB survived.
+  assert.deepEqual(listDbs(), [`${realSessionId}.db`], 'real thread DB must survive proxy child exit');
+  assert.deepEqual(listBrains(), [realSessionId], 'real thread brain dir must survive proxy child exit');
+});
+
+test('runAgyAcpProxy cleans up an ephemeral discovery stub on child exit even without session/delete', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-proxy-close-fallback-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const home = join(root, 'home');
+  mkdirSync(home, { recursive: true });
+  const host = fileURLToPath(new URL('../host.ts', import.meta.url));
+  const agent = fileURLToPath(new URL('./fake-acp-recorder.mjs', import.meta.url));
+  const child = spawn(
+    process.execPath,
+    ['--experimental-strip-types', host, AGY_ACP_PROXY_FLAG, AGY_ACP_PROXY_EPHEMERAL_DISCOVERY_FLAG, process.execPath, agent],
+    {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, HOME: home, USERPROFILE: home, AGY_TEST_MODEL_DISCOVERY: '1' },
+    },
+  );
+  const replies = [];
+  const rl = createInterface({ input: child.stdout });
+  rl.on('line', l => replies.push(JSON.parse(l)));
+  const waitReply = id => new Promise((resolve, reject) => {
+    const deadline = Date.now() + 10_000;
+    const poll = () => {
+      const hit = replies.find(m => m.id === id);
+      if (hit) return resolve(hit);
+      if (Date.now() > deadline) return reject(new Error(`timed out waiting for reply ${id}`));
+      setTimeout(poll, 10);
+    };
+    poll();
+  });
+
+  child.stdin.write(line({ id: 1, method: 'initialize', params: { protocolVersion: 1 } }) + '\n');
+  const initReply = await waitReply(1);
+  assert.deepEqual(initReply.result?.agentCapabilities?.sessionCapabilities, { delete: {} });
+
+  child.stdin.write(line({ id: 2, method: 'session/new', params: { cwd: root, mcpServers: [] } }) + '\n');
+  const newReply = await waitReply(2);
+  const createdSessionId = newReply.result?.sessionId;
+  assert.ok(createdSessionId);
+
+  const conversationsDir = join(home, '.gemini', 'antigravity-cli', 'conversations');
+  const brainDir = join(home, '.gemini', 'antigravity-cli', 'brain');
+  assert.deepEqual(readdirSync(conversationsDir).filter(name => name.endsWith('.db')), [`${createdSessionId}.db`]);
+
+  // Close stdin directly without sending session/delete (matching older BB 0.50/0.51 or timeout teardown).
+  const closed = new Promise(resolve => child.once('close', resolve));
+  child.stdin.end();
+  await closed;
+
+  assert.deepEqual(
+    readdirSync(conversationsDir).filter(name => name.endsWith('.db')),
+    [],
+    'child exit fallback must remove the uncleaned zero-step stub .db',
+  );
+  assert.deepEqual(readdirSync(brainDir), [], 'child exit fallback must remove the empty brain/<id>/ dir');
 });
