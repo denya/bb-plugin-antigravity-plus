@@ -1638,6 +1638,102 @@ export function classifyToolCall(event: AcpToolUpdateEvent): AcpDialectToolClass
   }
 }
 
+type AntigravityModelSupportMap = ReturnType<NonNullable<AcpDialect["modelSupportFromSessionModels"]>>;
+type AntigravityModelSupport = AntigravityModelSupportMap extends ReadonlyMap<string, infer V> ? V : never;
+
+const ANTIGRAVITY_EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"] as const;
+type AntigravityEffort = (typeof ANTIGRAVITY_EFFORT_ORDER)[number];
+const ANTIGRAVITY_EFFORT_LABELS: Readonly<Record<AntigravityEffort, string>> = {
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra",
+  max: "Max",
+};
+const ANTIGRAVITY_EFFORT_SUFFIX_RE = /^(.+)-(low|medium|high|xhigh|max)$/;
+
+const FIXED_EFFORT_MODEL_SUPPORT: AntigravityModelSupport = {
+  reasoningDiscovery: "known",
+  supportedReasoningEfforts: [],
+  defaultReasoningEffort: "medium",
+  supportedServiceTiers: [],
+};
+
+/**
+ * Derives per-model reasoning support from `agy`'s `session/new` `models.availableModels`
+ * list so BB's ACP bridge knows every model's reasoning ladder on the initial discovery call
+ * instead of spawning a fresh `session/new` probe whenever a non-default model is selected.
+ */
+export function antigravityModelSupportFromSessionModels(models: unknown): ReadonlyMap<string, AntigravityModelSupport> {
+  const supportByModel = new Map<string, AntigravityModelSupport>();
+  if (!models || typeof models !== "object" || Array.isArray(models)) return supportByModel;
+  const available = (models as { availableModels?: unknown }).availableModels;
+  if (!Array.isArray(available)) return supportByModel;
+
+  const grouped = new Map<string, Array<{ readonly modelId: string; readonly effort: AntigravityEffort }>>();
+  const unsuffixed: string[] = [];
+
+  for (const entry of available) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const rawId = (entry as { modelId?: unknown }).modelId;
+    if (typeof rawId !== "string") continue;
+    const modelId = rawId.trim();
+    if (!modelId) continue;
+
+    const match = ANTIGRAVITY_EFFORT_SUFFIX_RE.exec(modelId);
+    if (!match) {
+      unsuffixed.push(modelId);
+      continue;
+    }
+    const baseId = match[1]!;
+    const effort = match[2] as AntigravityEffort;
+    let list = grouped.get(baseId);
+    if (!list) {
+      list = [];
+      grouped.set(baseId, list);
+    }
+    if (!list.some(item => item.effort === effort)) {
+      list.push({ modelId, effort });
+    }
+  }
+
+  for (const modelId of unsuffixed) {
+    if ((grouped.get(modelId)?.length ?? 0) <= 1) {
+      supportByModel.set(modelId, FIXED_EFFORT_MODEL_SUPPORT);
+    }
+  }
+
+  for (const [baseId, entries] of grouped) {
+    if (entries.length === 1) {
+      supportByModel.set(entries[0]!.modelId, FIXED_EFFORT_MODEL_SUPPORT);
+      continue;
+    }
+    const present = new Set(entries.map(item => item.effort));
+    const sorted = ANTIGRAVITY_EFFORT_ORDER.filter(effort => present.has(effort));
+    const firstEffort = entries[0]!.effort;
+    // agy puts the server default first for Gemini families (e.g. high, xhigh, medium, low)
+    // and lists Claude families in ascending order (low, medium, high) with medium as default.
+    const defaultReasoningEffort: AntigravityEffort =
+      firstEffort !== sorted[0]
+        ? firstEffort
+        : present.has("medium")
+          ? "medium"
+          : firstEffort;
+    supportByModel.set(baseId, {
+      reasoningDiscovery: "known",
+      supportedReasoningEfforts: sorted.map(effort => ({
+        reasoningEffort: effort,
+        label: ANTIGRAVITY_EFFORT_LABELS[effort],
+        description: ANTIGRAVITY_EFFORT_LABELS[effort],
+      })),
+      defaultReasoningEffort,
+      supportedServiceTiers: [],
+    });
+  }
+
+  return supportByModel;
+}
+
 function supportsAntigravitySystemPromptAppend(meta: unknown): boolean {
   if (!meta || typeof meta !== "object" || Array.isArray(meta)) return false;
   const antigravity = (meta as Record<string, unknown>).antigravity;
@@ -1651,6 +1747,7 @@ function supportsAntigravitySystemPromptAppend(meta: unknown): boolean {
 export const antigravityAcpDialect: AcpDialect = {
   id: ANTIGRAVITY_ACP_DIALECT_ID,
   deferBridgeTools: true,
+  modelSupportFromSessionModels: antigravityModelSupportFromSessionModels,
   toolIdentity: event => toolIdentity(event) ?? undefined,
   classifyToolCall(event) {
     const classified = classifyToolCall(event);

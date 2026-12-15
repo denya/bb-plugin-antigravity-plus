@@ -8,6 +8,7 @@ import {
   ANTIGRAVITY_ACP_DIALECT_ID,
   CANONICAL_ANTIGRAVITY_TOOLS,
   antigravityAcpDialect,
+  antigravityModelSupportFromSessionModels,
   structuredCommandExitCode,
   registerAntigravityAcpDialect,
   inferAntigravityToolName,
@@ -1780,4 +1781,110 @@ test('explicit non-canonical event.name is never hijacked by title or rawInput h
     inferAntigravityToolName({ toolCallId: 'spaced_1', sessionUpdate: 'tool_call', name: 'Ask Question' }),
     'ask_question',
   );
+});
+
+test('antigravityModelSupportFromSessionModels declares per-model reasoning support from session/new availableModels', () => {
+  assert.equal(antigravityAcpDialect.modelSupportFromSessionModels, antigravityModelSupportFromSessionModels);
+
+  const support = antigravityModelSupportFromSessionModels({
+    currentModelId: 'gemini-4-neon-high',
+    availableModels: [
+      { modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+      { modelId: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon (XHigh)' },
+      { modelId: 'gemini-4-neon-medium', name: 'Gemini 4 Neon (Medium)' },
+      { modelId: 'gemini-4-neon-low', name: 'Gemini 4 Neon (Low)' },
+      { modelId: 'gemini-4-carbon-medium', name: 'Gemini 4 Carbon (Medium)' },
+      { modelId: 'gemini-4-carbon-high', name: 'Gemini 4 Carbon (High)' },
+      { modelId: 'gemini-4-carbon-low', name: 'Gemini 4 Carbon (Low)' },
+      { modelId: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+      { modelId: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)' },
+      { modelId: 'claude-opus-5-5-low', name: 'Claude Opus 5.5 (Low)' },
+      { modelId: 'claude-opus-5-5-medium', name: 'Claude Opus 5.5 (Medium)' },
+      { modelId: 'claude-opus-5-5-high', name: 'Claude Opus 5.5 (High)' },
+      { modelId: 'gpt-oss-120b-medium', name: 'GPT-OSS 120B (Medium)' },
+      { modelId: 'future-pro-high', name: 'Future Pro (High)' },
+      { modelId: 'future-pro-max', name: 'Future Pro (Max)' },
+      { modelId: 'future-pro-low', name: 'Future Pro (Low)' },
+    ],
+  });
+
+  assert.deepEqual(support.get('gemini-4-neon'), {
+    reasoningDiscovery: 'known',
+    defaultReasoningEffort: 'high',
+    supportedServiceTiers: [],
+    supportedReasoningEfforts: [
+      { reasoningEffort: 'low', label: 'Low', description: 'Low' },
+      { reasoningEffort: 'medium', label: 'Medium', description: 'Medium' },
+      { reasoningEffort: 'high', label: 'High', description: 'High' },
+      { reasoningEffort: 'xhigh', label: 'Extra', description: 'Extra' },
+    ],
+  });
+
+  assert.deepEqual(support.get('gemini-4-carbon'), {
+    reasoningDiscovery: 'known',
+    defaultReasoningEffort: 'medium',
+    supportedServiceTiers: [],
+    supportedReasoningEfforts: [
+      { reasoningEffort: 'low', label: 'Low', description: 'Low' },
+      { reasoningEffort: 'medium', label: 'Medium', description: 'Medium' },
+      { reasoningEffort: 'high', label: 'High', description: 'High' },
+    ],
+  });
+
+  assert.deepEqual(support.get('claude-opus-5-5'), {
+    reasoningDiscovery: 'known',
+    defaultReasoningEffort: 'medium',
+    supportedServiceTiers: [],
+    supportedReasoningEfforts: [
+      { reasoningEffort: 'low', label: 'Low', description: 'Low' },
+      { reasoningEffort: 'medium', label: 'Medium', description: 'Medium' },
+      { reasoningEffort: 'high', label: 'High', description: 'High' },
+    ],
+  });
+
+  assert.deepEqual(support.get('future-pro'), {
+    reasoningDiscovery: 'known',
+    defaultReasoningEffort: 'high',
+    supportedServiceTiers: [],
+    supportedReasoningEfforts: [
+      { reasoningEffort: 'low', label: 'Low', description: 'Low' },
+      { reasoningEffort: 'high', label: 'High', description: 'High' },
+      { reasoningEffort: 'max', label: 'Max', description: 'Max' },
+    ],
+  });
+
+  for (const fixedId of ['gemini-pro-orchestrator-neon', 'gemini-pro-orchestrator', 'gpt-oss-120b-medium']) {
+    assert.deepEqual(support.get(fixedId), {
+      reasoningDiscovery: 'known',
+      defaultReasoningEffort: 'medium',
+      supportedServiceTiers: [],
+      supportedReasoningEfforts: [],
+    }, fixedId);
+  }
+  assert.equal(support.has('gpt-oss-120b'), false, 'singleton suffixed model must not be split into a synthetic family');
+
+  // An unsuffixed model sharing a prefix with a singleton suffixed model still registers as fixed-effort.
+  const coexisting = antigravityModelSupportFromSessionModels({
+    availableModels: [
+      { modelId: 'alpha-mini' },
+      { modelId: 'alpha-mini-medium' },
+    ],
+  });
+  assert.deepEqual(coexisting.get('alpha-mini'), {
+    reasoningDiscovery: 'known',
+    defaultReasoningEffort: 'medium',
+    supportedServiceTiers: [],
+    supportedReasoningEfforts: [],
+  });
+  assert.deepEqual(coexisting.get('alpha-mini-medium'), {
+    reasoningDiscovery: 'known',
+    defaultReasoningEffort: 'medium',
+    supportedServiceTiers: [],
+    supportedReasoningEfforts: [],
+  });
+
+  // Malformed or empty inputs fail closed to an empty map.
+  assert.equal(antigravityModelSupportFromSessionModels(null).size, 0);
+  assert.equal(antigravityModelSupportFromSessionModels({}).size, 0);
+  assert.equal(antigravityModelSupportFromSessionModels({ availableModels: [{ modelId: '' }, null] }).size, 0);
 });
