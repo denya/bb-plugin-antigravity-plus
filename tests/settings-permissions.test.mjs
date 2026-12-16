@@ -440,3 +440,16 @@ test('quote-aware shell expansion check allows literal/escaped markdown backtick
   // ADVERSARIAL: unquoted backtick MUST be blocked
   assert.equal(evalCmd('bb tasks show `id`', rules), undefined);
 });
+
+test('a symlinked settings.json keeps its deny rules', { skip: process.platform === 'win32' }, () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-settings-link-'));
+  try {
+    const appDataDir = join(root, 'app');
+    mkdirSync(appDataDir);
+    writeFileSync(join(root, 'dotfile.json'), JSON.stringify({ permissions: { deny: ['command(sudo)'] } }));
+    symlinkSync(join(root, 'dotfile.json'), join(appDataDir, 'settings.json'));
+    assert.equal(createSettingsPermissionsLoader(appDataDir).load().deny.length, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
