@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import {
@@ -12,6 +12,7 @@ import {
   type ParsedShellCommand,
   type ParsedShellSegment,
 } from "./shell-command.ts";
+import { readBoundedRegularFile } from "./runtime-primitives.ts";
 
 export {
   hasUnsafeShellExpansion,
@@ -204,6 +205,8 @@ export interface SettingsPermissionsLoader {
   readonly appDataDir: string | undefined;
 }
 
+const MAX_SETTINGS_BYTES = 4 * 1024 * 1024;
+
 export function createSettingsPermissionsLoader(appDataDir: string | undefined): SettingsPermissionsLoader {
   const globalPath = appDataDir ? join(appDataDir, "settings.json") : undefined;
   const cache = new Map<string, { key: string; rules: ParsedPermissionRules }>();
@@ -214,7 +217,10 @@ export function createSettingsPermissionsLoader(appDataDir: string | undefined):
       const key = `${source}:${stat.mtimeMs}:${stat.size}:${stat.ino}`;
       const cached = cache.get(filePath);
       if (cached && cached.key === key) return cached.rules;
-      const parsed = JSON.parse(readFileSync(filePath, "utf8"));
+      // Follow symlinks: dotfile-managed settings must keep their deny rules.
+      const read = readBoundedRegularFile(filePath, MAX_SETTINGS_BYTES, { followSymlinks: true });
+      if (!read.ok) throw new Error(read.reason);
+      const parsed = JSON.parse(read.content);
       const rules = parseSettingsPermissions(parsed, source);
       cache.set(filePath, { key, rules });
       return rules;
