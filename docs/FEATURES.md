@@ -34,3 +34,7 @@ Verified against Antigravity CLI 1.5.31 on macOS (BB Desktop 0.52.0), 1.5.14 on 
 | BB Auto permission mode | Requires `agy 1.5.4+`, account rollout, and the OS terminal sandbox. Antigravity reviews tool calls and escalates to the user in BB. If Auto is unavailable, BB warns once per thread and uses Accept edits with user review. |
 
 Run `npm run smoke -- --capabilities --features --modes` for a protocol check in a temporary workspace. Add `--usage` to verify the CLI version and quota windows with a signed-in CLI. Set `BB_AGY_ACP_PROXY=0` to bypass the ACP proxy for troubleshooting.
+
+### Gemini MCP compatibility
+
+For native URL-only HTTP servers on IPv4 loopback, the ACP proxy supplies a session-local endpoint. It removes empty string enum alternatives from tool input schemas and omits exhausted enums. Tool calls, approval policy and the original MCP configuration are unchanged. Explicit ACP servers take precedence.

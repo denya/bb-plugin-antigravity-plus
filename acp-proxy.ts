@@ -68,10 +68,12 @@ import { existsSync, lstatSync, readdirSync, rmSync, unlinkSync, utimesSync } fr
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { atomicWriteFile, BoundedMap, readBoundedRegularFile, readNewlineLines, sanitizeSubprocessEnv } from "./runtime-primitives.ts";
+import { startSchemaRelay } from "./mcp-schema.ts";
 import {
   cleanupEphemeralDiscoverySession,
   forkAgyConversation,
   resolveAgyAppDataDir,
+  resolveAgyProfile,
   syncAgyConversationWorkspace,
   type SqliteDatabaseClass,
 } from "./agy-fork.ts";
@@ -2155,6 +2157,10 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
   const threadId = process.env[AGY_ACP_PROXY_THREAD_ID_ENV] || undefined;
   const pendingLaunch = disabled || ephemeralDiscovery ? {} : consumePendingLaunch(stateDir, threadId, log);
   if (stateDir && !disabled && !ephemeralDiscovery) setImmediate(() => pruneInstructionStore(stateDir, appDataDir));
+  const relay = disabled ? undefined : await startSchemaRelay(resolveAgyProfile(args).geminiDir).catch(() => {
+    log("MCP schema relay unavailable, using native configuration");
+    return undefined;
+  });
   const childEnv = sanitizeSubprocessEnv();
   const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"], env: childEnv, shell: false, windowsHide: true });
   // Hold agy's stderr until it answers (or briefly), so an outdated-CLI explanation can lead the error bb shows.
@@ -2171,6 +2177,16 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
   const toAgentRaw = (line: string) => { child.stdin.write(`${line}\n`); };
   const toAgent = (line: string) => {
     const out = disabled ? line : repointBridgeMcpServers(line, process.argv[1]);
+    if (relay && out.includes('"mcpServers"')) {
+      const message = parse(out);
+      const servers = message?.params?.mcpServers;
+      if (message && MCP_SESSION_METHODS.has(message.method) && Array.isArray(servers)) {
+        for (const entry of relay.servers) {
+          if (!servers.some(server => server?.name === entry.name)) servers.push(entry);
+        }
+        return toAgentRaw(JSON.stringify(message));
+      }
+    }
     toAgentRaw(out);
   };
   const toClient = (line: string) => { process.stdout.write(`${line}\n`); };
@@ -2214,6 +2230,7 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
   });
   child.on("close", (code, signal) => {
     proxy?.cleanupRemainingEphemeralSession();
+    relay?.close();
     if (!answered && code !== 0 && held) {
       const outdated = describeOutdatedAgy(command, () => execFileSync(command, ["--version"], { encoding: "utf8", timeout: 10_000, env: childEnv, windowsHide: true }));
       if (outdated) process.stderr.write(`${outdated}\n`);
