@@ -19,7 +19,3 @@ The suite covers retry of a busy prompt through the shared ACP bridge, `antigrav
 ## Permission policy v3
 
 Run `tests/permission-v2.test.mjs` and `tests/permission-v3-regression.test.mjs` alongside the proxy, Pi and matcher suites. Verify structural shell parsing, semantic MCP capability gating, trusted workspace script verification, that late model results cannot approve after cancellation or rule changes, sensitive paths require approval through broad roots, project `.agents/settings.json` cannot self-promote into trusted workspaces, and one-use consent belongs to the accepted task and turn. Use isolated temporary state and mock approval responses.
-
-### MCP compatibility smoke test
-
-Run the provider with a URL-only loopback MCP server whose optional string enum includes an empty string. Check the CLI tool declaration, a Neon turn and a tools/list refresh. Do not invoke an external action. Check JSON and SSE with tests/mcp-schema.test.mjs.

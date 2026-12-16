@@ -44,7 +44,6 @@
     "swarm-view.ts",
     "thread-error-status.ts",
     "acp-proxy.ts",
-    "mcp-schema.ts",
     "shell-command.ts",
     "settings-permissions.ts",
     "permission-gate.ts",
