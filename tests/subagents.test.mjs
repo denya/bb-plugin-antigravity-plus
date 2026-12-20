@@ -204,3 +204,117 @@ test('Full access with subagentsDisabled downgrades bridge options, preserves re
   assert.equal(c.usesRestrictedFullAccess('child-t'), true);
   assert.equal(forked.parsed.params.options.permissionMode, 'accept-edits');
 });
+
+test('user turn/steer (permissionEscalation=ask) is allowed on system/agent-initiated turns (permissionEscalation=deny)', () => {
+  const c = createSubagentController();
+
+  // Auto mode: system turn starts with permissionEscalation='deny', user steers with 'ask'.
+  c.rememberAndTransformRequest(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 10,
+    method: 'turn/start',
+    params: {
+      threadId: 'auto-unattended',
+      options: {
+        permissionMode: 'auto',
+        permissionScope: 'workspace',
+        approvalReviewer: 'automatic',
+        permissionEscalation: 'deny',
+        providerOptions: { autoApprove: false, subagentsDisabled: false },
+      },
+    },
+  }));
+
+  const userSteerAuto = c.prepareRequest(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 11,
+    method: 'turn/steer',
+    params: {
+      threadId: 'auto-unattended',
+      options: {
+        permissionMode: 'auto',
+        permissionScope: 'workspace',
+        approvalReviewer: 'automatic',
+        permissionEscalation: 'ask',
+        providerOptions: { autoApprove: false, subagentsDisabled: false },
+      },
+    },
+  }));
+  assert.equal(userSteerAuto.policyError, undefined);
+  assert.equal(c.getThreadPolicy('auto-unattended')?.permissionEscalation, 'deny');
+
+  // Changing permissionMode or subagentsDisabled during user steer on an unattended turn is still rejected.
+  const modeChangeSteer = c.prepareRequest(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 12,
+    method: 'turn/steer',
+    params: {
+      threadId: 'auto-unattended',
+      options: {
+        permissionMode: 'accept-edits',
+        permissionScope: 'workspace',
+        approvalReviewer: 'user',
+        permissionEscalation: 'ask',
+        providerOptions: { autoApprove: false, subagentsDisabled: false },
+      },
+    },
+  }));
+  assert.deepEqual(modeChangeSteer.policyError, {
+    id: 12,
+    message: 'Permission or subagent settings changed. Wait for the current turn to finish, then send this input as a new turn.',
+  });
+
+  const subagentChangeSteer = c.prepareRequest(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 13,
+    method: 'turn/steer',
+    params: {
+      threadId: 'auto-unattended',
+      options: {
+        permissionMode: 'auto',
+        permissionScope: 'workspace',
+        approvalReviewer: 'automatic',
+        permissionEscalation: 'ask',
+        providerOptions: { autoApprove: false, subagentsDisabled: true },
+      },
+    },
+  }));
+  assert.deepEqual(subagentChangeSteer.policyError, {
+    id: 13,
+    message: 'Permission or subagent settings changed. Wait for the current turn to finish, then send this input as a new turn.',
+  });
+
+  // Accept-edits mode with autoApprove=true: system turn has deny (approvalMode=ask), user steer has ask (approvalMode=auto-in-sandbox).
+  c.rememberAndTransformRequest(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 20,
+    method: 'turn/start',
+    params: {
+      threadId: 'accept-edits-unattended',
+      options: {
+        permissionMode: 'accept-edits',
+        permissionScope: 'workspace',
+        approvalReviewer: 'user',
+        permissionEscalation: 'deny',
+        providerOptions: { autoApprove: true, promptOnSandboxEscape: true, subagentsDisabled: false },
+      },
+    },
+  }));
+  const userSteerAcceptEdits = c.prepareRequest(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 21,
+    method: 'turn/steer',
+    params: {
+      threadId: 'accept-edits-unattended',
+      options: {
+        permissionMode: 'accept-edits',
+        permissionScope: 'workspace',
+        approvalReviewer: 'user',
+        permissionEscalation: 'ask',
+        providerOptions: { autoApprove: true, promptOnSandboxEscape: true, subagentsDisabled: false },
+      },
+    },
+  }));
+  assert.equal(userSteerAcceptEdits.policyError, undefined);
+  assert.equal(c.getThreadPolicy('accept-edits-unattended')?.approvalMode.kind, 'ask');
+});

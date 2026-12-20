@@ -200,6 +200,21 @@ function policiesMatch(left: ThreadPolicy, right: ThreadPolicy): boolean {
   );
 }
 
+/**
+ * BB sets `permissionEscalation: "deny"` on system/agent-initiated turns (e.g. child-thread
+ * notifications) and `"ask"` when the user steers that running turn. Allow user steers on an
+ * unattended turn when `permissionMode` and `subagentsEnabled` are unchanged; `turn/steer` never
+ * mutates the active turn's `previousPolicy`.
+ */
+function isUserSteerOnUnattendedTurn(previous: ThreadPolicy, next: ThreadPolicy): boolean {
+  return (
+    previous.permissionEscalation === "deny" &&
+    next.permissionEscalation === "ask" &&
+    previous.permissionMode === next.permissionMode &&
+    previous.subagentsEnabled === next.subagentsEnabled
+  );
+}
+
 function parseApprovalEnvelope(message: unknown): {
   id: string | number;
   threadId: string;
@@ -416,7 +431,11 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
     // Queued turn/steer arrives while the current turn can still have pending approvals.
     // Never mutate the active turn's policy; reject steers that change approval or subagent settings.
     if (method === "turn/steer") {
-      if (previousPolicy && !policiesMatch(previousPolicy, nextPolicy)) {
+      if (
+        previousPolicy &&
+        !policiesMatch(previousPolicy, nextPolicy) &&
+        !isUserSteerOnUnattendedTurn(previousPolicy, nextPolicy)
+      ) {
         const safeOutbound = transformOutboundRequest(line, request, params, previousPolicy);
         return {
           line: safeOutbound.line,
