@@ -5,6 +5,11 @@ import { join } from "node:path";
 import test from "node:test";
 import { AgyAcpProxy } from "../acp-proxy.ts";
 import {
+  buildCommandCodeFacts,
+  parseSettingsPermissions,
+  settingsPermissionDecision,
+} from "../settings-permissions.ts";
+import {
   allRmSegmentsVerifiedScratch,
   evaluateHardPreGate,
   evaluateScratchOriginGate,
@@ -599,4 +604,105 @@ test("Fix 3: Deterministic /tmp scratch rm cleanup in && chains works end-to-end
     rmSync(otherAgentTmpFile, { force: true });
     rmSync(symlinkTmpFile, { force: true });
   }
+});
+
+test("Fix 4: buildCommandCodeFacts verifies $HOME/ and ~/ scripts inside globally allowed write_file roots and rejects $VAR/traversal", () => {
+  const dir = mkdtempSync(join(tmpdir(), "home-script-verify-"));
+  try {
+    const scriptPath = join(dir, "run_demo.sh");
+    writeFileSync(scriptPath, "#!/bin/sh\necho ok\n");
+    const home = process.env.HOME;
+    const relFromHome = home && scriptPath.startsWith(home + "/") ? scriptPath.slice(home.length + 1) : undefined;
+
+    const rules = parseSettingsPermissions({
+      permissions: { allow: [`write_file(${dir})`] },
+    }, "global");
+
+    const absFacts = buildCommandCodeFacts(`bash "${scriptPath}" --execute`, rules, {
+      provider: "antigravity",
+      bypassSandbox: true,
+      cwd: dir,
+      exactTaskConsent: false,
+    });
+    assert.equal(absFacts.workspace_scripts_verified, true);
+
+    if (relFromHome) {
+      const homeVarFacts = buildCommandCodeFacts(`bash "$HOME/${relFromHome}" --execute`, rules, {
+        provider: "antigravity",
+        bypassSandbox: true,
+        cwd: dir,
+        exactTaskConsent: false,
+      });
+      assert.equal(homeVarFacts.workspace_scripts_verified, true);
+
+      const tildeFacts = buildCommandCodeFacts(`bash ~/${relFromHome} --execute`, rules, {
+        provider: "antigravity",
+        bypassSandbox: true,
+        cwd: dir,
+        exactTaskConsent: false,
+      });
+      assert.equal(tildeFacts.workspace_scripts_verified, true);
+    }
+
+    // Extra $VAR or traversal MUST stay unverified
+    const injFacts = buildCommandCodeFacts(`bash "$HOME/$OTHER/run_demo.sh"`, rules, {
+      provider: "antigravity",
+      bypassSandbox: true,
+      cwd: dir,
+      exactTaskConsent: false,
+    });
+    assert.equal(injFacts.workspace_scripts_verified, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Fix 4b: global write_file + command(regex:...) allow jobs state scripts cleanly in Layer 4 while blocking traversal", () => {
+  const jobsRoot = "/opt/example-home/.local/state/example-agent/jobs";
+  const jobsRegex =
+    `command(regex:(?!.*\\.\\.)bash\\s+["']?(?:\\$HOME|~|/opt/example-home)/\\.local/state/example-agent/jobs/[A-Za-z0-9._/-]+\\.sh["']?(?:\\s+--[a-z0-9-]+)*)`;
+  const rules = parseSettingsPermissions({
+    permissions: { allow: [`write_file(${jobsRoot})`, jobsRegex] },
+  }, "global");
+  const opts = [
+    { optionId: "ok", kind: "allow_once" },
+    { optionId: "no", kind: "reject_once" },
+  ];
+
+  const editRes = settingsPermissionDecision(
+    { params: { toolCall: { name: "edit_file", rawInput: { Path: `${jobsRoot}/case1/build_demo.py` } }, options: opts } },
+    rules,
+    { activeQwen: true },
+  );
+  assert.equal(editRes?.kind, "allow");
+
+  const execRes = settingsPermissionDecision(
+    {
+      params: {
+        toolCall: {
+          name: "run_command",
+          rawInput: { CommandLine: `bash "$HOME/.local/state/example-agent/jobs/08_17_DEMO/run_02-demo.sh" --execute`, BypassSandbox: true },
+        },
+        options: opts,
+      },
+    },
+    rules,
+    { activeQwen: true, bypassSandbox: true },
+  );
+  assert.equal(execRes?.kind, "allow");
+
+  const travRes = settingsPermissionDecision(
+    {
+      params: {
+        toolCall: {
+          name: "run_command",
+          rawInput: { CommandLine: `bash "$HOME/.local/state/example-agent/jobs/08_17_DEMO/../../evil.sh"`, BypassSandbox: true },
+        },
+        options: opts,
+      },
+    },
+    rules,
+    { activeQwen: true, bypassSandbox: true },
+  );
+  assert.equal(travRes, undefined);
 });
