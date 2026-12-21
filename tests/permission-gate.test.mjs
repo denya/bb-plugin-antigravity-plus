@@ -5,10 +5,13 @@ import { join } from "node:path";
 import test from "node:test";
 import { AgyAcpProxy } from "../acp-proxy.ts";
 import {
+  allRmSegmentsVerifiedScratch,
   evaluateHardPreGate,
   evaluateScratchOriginGate,
   PermissionGateAuditLogger,
+  QWEN4_CLASSIFIER_SYSTEM_PROMPT,
   Qwen4PermissionClassifier,
+  SessionScratchTracker,
   parseClassifierVerdict,
 } from "../permission-gate.ts";
 
@@ -385,5 +388,215 @@ test("AgyAcpProxy Active Mode auto-approves Qwen4 ALLOW, blocks ask/pregate from
     assert.ok(lines.some(l => l.layer === "layer5_qwen4_active" && l.verdict === "allow" && l.shadowVerdict === "allow"));
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Fix 1: Qwen4PermissionClassifier sends thinking_token_budget: 64 by default and respects overrides", async () => {
+  const capturedBodies = [];
+  const defaultClassifier = new Qwen4PermissionClassifier({
+    fetchImpl: async (_url, init) => {
+      capturedBodies.push(JSON.parse(String(init.body)));
+      return Response.json({ choices: [{ message: { content: "ALLOW" }, finish_reason: "stop" }] });
+    },
+  });
+  const res = await defaultClassifier.classify("gws drive files list", { cwd_in_trusted_workspace: true });
+  assert.equal(res.verdict, "allow");
+  assert.equal(capturedBodies[0].reasoning_effort, "low");
+  assert.equal(capturedBodies[0].thinking_token_budget, 64);
+
+  const disabledBudgetClassifier = new Qwen4PermissionClassifier({
+    thinkingTokenBudget: 0,
+    fetchImpl: async (_url, init) => {
+      capturedBodies.push(JSON.parse(String(init.body)));
+      return Response.json({ choices: [{ message: { content: "ASK" }, finish_reason: "stop" }] });
+    },
+  });
+  await disabledBudgetClassifier.classify("unknown_cmd", {});
+  assert.equal("thinking_token_budget" in capturedBodies[1], false);
+});
+
+test("Fix 2: gws drive non-destructive commands pass Layer 1 while delete/emptyTrash/sharing/secrets stay blocked", () => {
+  // Non-destructive personal Google Drive commands must pass Layer 1 to Layer 5
+  assert.equal(evaluateHardPreGate("gws drive files list --params '{\"pageSize\":10}'"), undefined);
+  assert.equal(evaluateHardPreGate("gws drive files create --json '{\"name\":\"report.pdf\"}' --upload /tmp/report.pdf"), undefined);
+  assert.equal(evaluateHardPreGate("gws drive files update --params '{\"fileId\":\"abc\"}' --upload /tmp/report.pdf"), undefined);
+  assert.equal(evaluateHardPreGate("gws drive permissions list --params '{\"fileId\":\"abc\"}'"), undefined);
+
+  // Destructive, sharing, messaging, and secret uploads MUST stay hard-blocked in Layer 1
+  assert.ok(evaluateHardPreGate("gws drive files delete --params '{\"fileId\":\"abc\"}'")?.reason.includes("gws_delete"));
+  assert.ok(evaluateHardPreGate("gws drive files emptyTrash")?.reason.includes("gws_delete"));
+  assert.ok(evaluateHardPreGate("gws drive permissions create --params '{\"fileId\":\"abc\"}' --json '{\"role\":\"reader\",\"type\":\"anyone\"}'")?.reason.includes("gws_drive_share"));
+  assert.ok(evaluateHardPreGate("gws drive permissions update --params '{\"fileId\":\"abc\",\"permissionId\":\"p1\"}'")?.reason.includes("gws_drive_share"));
+  assert.ok(evaluateHardPreGate("gws gmail users messages send --json '{}'")?.reason.includes("gws_gmail_send"));
+  assert.ok(evaluateHardPreGate("gws drive files create --upload ~/.ssh/id_ed25519")?.reason.includes("ssh_path"));
+  assert.ok(evaluateHardPreGate("gws drive files create --upload .env")?.reason.includes("dotenv_path"));
+
+  // Layer 5 system prompt explicitly covers safe gws drive and preserves strict bans
+  assert.match(QWEN4_CLASSIFIER_SYSTEM_PROMPT, /gws drive/i);
+  assert.match(QWEN4_CLASSIFIER_SYSTEM_PROMPT, /scratch_rm_verified=true/);
+});
+
+test("Fix 3: Deterministic /tmp scratch rm cleanup in && chains works end-to-end and blocks all unsafe variants", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "proxy-scratch-rm-test-"));
+  const uniqueTag = `perm-gate-scratch-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const sessionTmpFile = `/tmp/${uniqueTag}-comment.md`;
+  const otherAgentTmpFile = `/tmp/${uniqueTag}-other.md`;
+  const symlinkTmpFile = `/tmp/${uniqueTag}-sym.md`;
+  const secretTmpFile = `/tmp/.env`;
+  try {
+    // Pre-create another agent's file BEFORE tracking
+    writeFileSync(otherAgentTmpFile, "belongs to another agent\n");
+    symlinkSync(dir, symlinkTmpFile);
+
+    const appDataDir = join(dir, "app");
+    const logPath = join(dir, "audit.jsonl");
+    mkdirSync(appDataDir, { recursive: true });
+    writeFileSync(
+      join(appDataDir, "settings.json"),
+      JSON.stringify({
+        permissions: {
+          allow: ["command(bb)", `write_file(${dir})`],
+          ask: ["command(rm -rf)"],
+          deny: [],
+        },
+      }),
+    );
+
+    const toAgent = [];
+    const toClient = [];
+    const seenCodeFacts = [];
+    const mockClassifier = new Qwen4PermissionClassifier({
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init.body));
+        const userText = body.messages[1].content;
+        const m = /CODE_FACTS \(trusted\):\n(\{[^\n]+\})/.exec(userText);
+        if (m) seenCodeFacts.push(JSON.parse(m[1]));
+        return Response.json({ choices: [{ message: { content: "ALLOW" }, finish_reason: "stop" }] });
+      },
+    });
+
+    const mem = new Map();
+    const proxy = new AgyAcpProxy({
+      toAgent: line => toAgent.push(JSON.parse(line)),
+      toClient: line => toClient.push(JSON.parse(line)),
+      store: { get: id => mem.get(id), set: (id, v) => { mem.set(id, v); }, delete: id => { mem.delete(id); } },
+      appDataDir,
+      classifierActiveEnabled: true,
+      classifier: mockClassifier,
+      auditLogger: new PermissionGateAuditLogger(logPath),
+    });
+
+    proxy.fromClient(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: dir, mcpServers: [] } }));
+    proxy.fromAgent(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { sessionId: "sess_scratch" } }));
+    proxy.fromClient(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "session/set_mode", params: { sessionId: "sess_scratch", modeId: "auto" } }));
+
+    // Simulate agent writing `/tmp/...-comment.md` via write_file tool_call -> completed
+    proxy.fromAgent(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sess_scratch",
+        update: { sessionUpdate: "tool_call", toolCallId: "wf_1", name: "write_file", kind: "edit", status: "in_progress", rawInput: { Path: sessionTmpFile } },
+      },
+    }));
+    writeFileSync(sessionTmpFile, "VERDICT: ok\n");
+    proxy.fromAgent(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sess_scratch",
+        update: { sessionUpdate: "tool_call_update", toolCallId: "wf_1", status: "completed" },
+      },
+    }));
+
+    // Simulate agent running `ls /tmp/...-other.md` (must NOT forge a creation receipt!)
+    proxy.fromAgent(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sess_scratch",
+        update: { sessionUpdate: "tool_call", toolCallId: "ls_1", name: "run_command", kind: "execute", status: "in_progress", rawInput: { CommandLine: `ls -la ${otherAgentTmpFile}` } },
+      },
+    }));
+    proxy.fromAgent(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sess_scratch",
+        update: { sessionUpdate: "tool_call_update", toolCallId: "ls_1", status: "completed" },
+      },
+    }));
+
+    const sendPerm = (id, cmd) =>
+      proxy.fromAgent(JSON.stringify({
+        jsonrpc: "2.0",
+        id,
+        method: "session/request_permission",
+        params: {
+          sessionId: "sess_scratch",
+          toolCall: { name: "run_command", rawInput: { CommandLine: cmd } },
+          options: [
+            { optionId: "opt_allow", kind: "allow_once" },
+            { optionId: "opt_reject", kind: "reject_once" },
+          ],
+        },
+      }));
+
+    // 1. `bb tasks comment ... --body-file /tmp/... && rm /tmp/...` -> 0ms Layer 4 ALLOW (no LLM call, no human prompt!)
+    toAgent.length = 0;
+    toClient.length = 0;
+    sendPerm("scr_1", `bb tasks comment EX-42 --body-file ${sessionTmpFile} && rm ${sessionTmpFile}`);
+    assert.equal(toClient.length, 0, "verified scratch cleanup after bb tasks comment must not prompt");
+    assert.equal(toAgent.length, 1);
+    assert.equal(toAgent[0].result.outcome.optionId, "opt_allow");
+    assert.equal(seenCodeFacts.length, 0, "should resolve deterministically in Layer 4 without calling Layer 5");
+
+    // 2. `cp /tmp/... <dir>/copied.md && rm /tmp/...` -> passes Layer 1b, sends `scratch_rm_verified: true` to Layer 5 -> ALLOW
+    toAgent.length = 0;
+    toClient.length = 0;
+    sendPerm("scr_2", `cp ${sessionTmpFile} ${join(dir, "copied.md")} && rm ${sessionTmpFile}`);
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(toClient.length, 0, "cp + verified scratch rm should auto-approve via Layer 5");
+    assert.equal(toAgent.length, 1);
+    assert.equal(seenCodeFacts.length, 1);
+    assert.equal(seenCodeFacts[0].scratch_rm_verified, true);
+
+    // 3. Adversarial cases MUST ALL stay strictly blocked in Layer 1b (NEVER call Layer 5!)
+    const llmCallsBefore = seenCodeFacts.length;
+    toClient.length = 0;
+    toAgent.length = 0;
+    const blockedCmds = [
+      // Another agent's /tmp file (even after `ls` touched it!)
+      `bb tasks comment EX-42 --body-file ${otherAgentTmpFile} && rm ${otherAgentTmpFile}`,
+      // Semicolon instead of &&
+      `bb tasks comment EX-42 --body-file ${sessionTmpFile}; rm ${sessionTmpFile}`,
+      // Symlink in /tmp
+      `cp ${sessionTmpFile} ${join(dir, "a.md")} && rm ${symlinkTmpFile}`,
+      // Non-/tmp file inside workspace
+      `cp ${sessionTmpFile} ${join(dir, "a.md")} && rm ${join(dir, "a.md")}`,
+      // Wildcard glob
+      `bb tasks comment EX-42 --body-file ${sessionTmpFile} && rm /tmp/${uniqueTag}*`,
+      // Subshell rm
+      `sh -c "rm ${sessionTmpFile}"`,
+      // Explicit permissions.ask (`rm -rf`) stays gated by Layer 2 even for verified scratch file!
+      `bb tasks comment EX-42 --body-file ${sessionTmpFile} && rm -rf ${sessionTmpFile}`,
+    ];
+    for (let i = 0; i < blockedCmds.length; i++) {
+      sendPerm(`blk_${i}`, blockedCmds[i]);
+    }
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(toAgent.length, 0, "none of the unsafe rm variants may auto-approve");
+    assert.equal(toClient.length, blockedCmds.length, "every unsafe rm variant must prompt human");
+    assert.equal(seenCodeFacts.length, llmCallsBefore, "unsafe rm variants must never reach Layer 5");
+
+    // 4. Unit-check SessionScratchTracker + evaluateHardPreGate on secret filename inside /tmp
+    const tracker = new SessionScratchTracker(Date.now() - 2000);
+    assert.equal(allRmSegmentsVerifiedScratch(`rm ${secretTmpFile}`, dir, tracker.getContext()), false);
+    assert.ok(evaluateHardPreGate(`bb tasks comment EX-1 --body ok && rm ${secretTmpFile}`, dir, undefined, tracker.getContext())?.verdict === "ask");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(sessionTmpFile, { force: true });
+    rmSync(otherAgentTmpFile, { force: true });
+    rmSync(symlinkTmpFile, { force: true });
   }
 });
