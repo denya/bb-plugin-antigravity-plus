@@ -245,7 +245,7 @@ export function createPiPermissionGate(options: PiPermissionGateOptions = {}) {
     new Qwen4PermissionClassifier({
       endpoint: process.env.BB_PI_CLASSIFIER_URL ?? process.env.BB_AGY_CLASSIFIER_URL,
       model: process.env.BB_PI_CLASSIFIER_MODEL ?? process.env.BB_AGY_CLASSIFIER_MODEL,
-      timeoutMs: Number.isFinite(timeoutEnv) && timeoutEnv > 0 ? timeoutEnv : 3000,
+      timeoutMs: Number.isFinite(timeoutEnv) && timeoutEnv > 0 ? timeoutEnv : 6000,
     });
 
   const auditLogger =

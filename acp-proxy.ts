@@ -85,9 +85,12 @@ import {
 import { summarizeCommandHead } from "./shell-command.ts";
 import { claimTaskConsent } from "./task-consent.ts";
 import {
+  allRmSegmentsVerifiedScratch,
   evaluateHardPreGate,
+  isVerifiedScratchRmSegment,
   PermissionGateAuditLogger,
   Qwen4PermissionClassifier,
+  SessionScratchTracker,
   type Qwen4Classification,
 } from "./permission-gate.ts";
 import { homedir } from "node:os";
@@ -867,6 +870,7 @@ interface SessionContext {
   mcpServers: unknown;
   modeId?: string;
   epoch?: number;
+  scratchTracker?: SessionScratchTracker;
 }
 interface NewSessionContext extends SessionContext { instructions?: string; isFork?: boolean }
 
@@ -1152,6 +1156,19 @@ export class AgyAcpProxy {
           );
         }
 
+        const scratchTracker = session.scratchTracker ?? (session.scratchTracker = new SessionScratchTracker());
+        const reqToolCall = message.params?.toolCall;
+        if (isPlainObject(reqToolCall) && typeof reqToolCall.toolCallId === "string" && isPlainObject(reqToolCall.rawInput)) {
+          scratchTracker.recordToolStart(
+            reqToolCall.toolCallId,
+            typeof reqToolCall.name === "string" ? reqToolCall.name : "",
+            typeof reqToolCall.kind === "string" ? reqToolCall.kind : undefined,
+            reqToolCall.rawInput,
+            sessionCwd,
+          );
+        }
+        const scratchContext = scratchTracker.getContext();
+
         if (session.modeId === "auto") {
           const rules = this.settingsPermissions.load(sessionCwd, this.classifierActiveEnabled);
           const policyVersion = this.classifierActiveEnabled ? 3 : 1;
@@ -1162,6 +1179,8 @@ export class AgyAcpProxy {
             threadId: this.options.threadId,
             mcpServers: session.mcpServers,
             appDataDir: this.settingsPermissions.appDataDir,
+            isVerifiedScratchRmSegment: (seg: Parameters<typeof isVerifiedScratchRmSegment>[0], cwd?: string) =>
+              isVerifiedScratchRmSegment(seg, cwd, scratchContext),
             log: this.options.log,
           };
           let decision = settingsPermissionDecision(message, rules, policy);
@@ -1203,7 +1222,9 @@ export class AgyAcpProxy {
           }
 
           // Layer 1b: Structural Hard Pre-Gate (Ban 1/2/3 + obfuscation + injection; NEVER overridable by static allow or LLM).
-          const hardPreGate = shellInfo ? evaluateHardPreGate(shellInfo.commandLine, sessionCwd, this.options.threadId) : undefined;
+          const hardPreGate = shellInfo
+            ? evaluateHardPreGate(shellInfo.commandLine, sessionCwd, this.options.threadId, scratchContext)
+            : undefined;
           if (hardPreGate && shellInfo) {
             this.permissionRequests.set(message.id, {
               sessionId,
@@ -1277,6 +1298,7 @@ export class AgyAcpProxy {
               provider: "antigravity-plus", threadId: this.options.threadId, cwd: sessionCwd, command: shellInfo.commandLine,
             });
             const exactTaskConsent = consent?.exact === true;
+            const scratchRmVerified = allRmSegmentsVerifiedScratch(shellInfo.commandLine, sessionCwd, scratchContext);
             const codeFacts = buildCommandCodeFacts(shellInfo.commandLine, rules, {
               provider: "antigravity",
               bypassSandbox: shellInfo.bypassSandbox,
@@ -1285,6 +1307,7 @@ export class AgyAcpProxy {
               appDataDir: this.settingsPermissions.appDataDir,
               exactTaskConsent,
               policyVersion: 3,
+              scratchRmVerified,
             });
 
             // Sandbox-bypass eligibility guard: an untrusted cwd with no matching global allow rule
@@ -1434,6 +1457,7 @@ export class AgyAcpProxy {
       if (this.compactions.size > 0) this.recordCompactionText(message);
       if (this.deniedSessions.size > 0) this.clearDenialOnAgentMessage(message);
       if (this.handleSwarmSessionUpdate(message)) return;
+      this.trackSessionScratchUpdate(message);
     }
     if (message && isResponse(message)) {
       const callback = typeof message.id === "string" ? this.internal.get(message.id) : undefined;
@@ -1505,6 +1529,7 @@ export class AgyAcpProxy {
           this.sessions.set(sessionId, {
             cwd: context.cwd,
             mcpServers: context.mcpServers,
+            scratchTracker: new SessionScratchTracker(),
           });
           this.seedSwarmBoardCursor(sessionId, context.isFork === true);
           if (context.instructions !== undefined) this.options.store.set(sessionId, context.instructions);
@@ -1598,6 +1623,33 @@ export class AgyAcpProxy {
     const current = readNewSwarmBoardMessages(sessionId, 0, { appDataDir });
     this.swarmBoardCursors.set(sessionId, current.latestSeq);
     if (current.latestSeq > 0) this.activeSwarmSessions.add(sessionId);
+  }
+
+  private trackSessionScratchUpdate(message: Json): void {
+    const sessionId = message.params?.sessionId;
+    const update = message.params?.update;
+    if (typeof sessionId !== "string" || !isPlainObject(update)) return;
+    if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return;
+    const toolCallId = typeof update.toolCallId === "string" ? update.toolCallId : undefined;
+    if (!toolCallId) return;
+    // Ignore multiplexed subagent/swarm worker tool calls
+    const prefixUuid = extractSwarmWorkerPrefixUuid(toolCallId);
+    if (prefixUuid && prefixUuid !== sessionId.toLowerCase()) return;
+
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    const tracker = session.scratchTracker ?? (session.scratchTracker = new SessionScratchTracker());
+    const cwd = typeof session.cwd === "string" ? session.cwd : undefined;
+    const name = typeof update.name === "string" ? update.name : "";
+    const kind = typeof update.kind === "string" ? update.kind : undefined;
+    const status = typeof update.status === "string" ? update.status : undefined;
+
+    if (isPlainObject(update.rawInput)) {
+      tracker.recordToolStart(toolCallId, name, kind, update.rawInput, cwd);
+    }
+    if (status === "completed") {
+      tracker.recordToolComplete(toolCallId, cwd);
+    }
   }
 
   private getSessionToolDecisions(sessionId: string): BoundedMap<string, "drop" | "forward"> {

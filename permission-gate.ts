@@ -30,9 +30,7 @@ export interface ScratchOriginFacts {
   reason?: string;
 }
 
-export interface ScratchOriginInput {
-  commandLine: string;
-  cwd?: string;
+export interface ScratchOriginContext {
   sessionStartedAtMs?: number;
   seenTokens?: ReadonlySet<string>;
   /** Trusted creation receipts for every canonical entry, never tool text. */
@@ -40,10 +38,16 @@ export interface ScratchOriginInput {
   maxEntries?: number;
 }
 
+export interface ScratchOriginInput extends ScratchOriginContext {
+  commandLine: string;
+  cwd?: string;
+}
+
 export interface Qwen4ClassifierOptions {
   endpoint?: string;
   model?: string;
   timeoutMs?: number;
+  thinkingTokenBudget?: number;
   fetchImpl?: typeof fetch;
 }
 
@@ -283,6 +287,7 @@ function inspectSegmentPreGate(
   cwd: string | undefined,
   threadId: string | undefined,
   depth: number,
+  allowVerifiedScratchRm = false,
 ): string | undefined {
   // 1. Variable-smuggled `rm` (e.g. `a=rm`)
   for (const env of seg.envAssignments) {
@@ -323,9 +328,11 @@ function inspectSegmentPreGate(
     }
   }
 
-  // 4. Always-blocked executables
+  // 4. Always-blocked executables (except verified session-created /tmp scratch `rm` in && chains)
   if (ALWAYS_BLOCKED_EXECUTABLES[exe]) {
-    return ALWAYS_BLOCKED_EXECUTABLES[exe];
+    if (!(exe === "rm" && allowVerifiedScratchRm)) {
+      return ALWAYS_BLOCKED_EXECUTABLES[exe];
+    }
   }
 
   // 4. Executable-specific structural rules
@@ -456,11 +463,14 @@ function inspectSegmentPreGate(
     }
   }
 
-  // Google Workspace CLI (gws) messaging / deletes
+  // Google Workspace CLI (gws) messaging / deletes / sharing
   if (exe === "gws") {
     const s1 = seg.args[0]?.value;
     if (s1 === "gmail" && seg.args.slice(1).some(a => a.value === "send")) return "gws_gmail_send";
-    if ((s1 === "drive" || s1 === "calendar") && seg.args.slice(1).some(a => a.value === "delete")) return "gws_delete";
+    if ((s1 === "drive" || s1 === "calendar") && seg.args.slice(1).some(a => a.value === "delete" || a.value === "emptyTrash")) return "gws_delete";
+    if (s1 === "drive" && seg.args[1]?.value === "permissions" && seg.args.slice(2).some(a => a.value === "create" || a.value === "update")) {
+      return "gws_drive_share";
+    }
   }
 
   // Package publish
@@ -566,6 +576,7 @@ function evaluateHardPreGateInternal(
   cwd: string | undefined,
   threadId: string | undefined,
   depth: number,
+  scratch?: ScratchOriginContext,
 ): PreGateResult | undefined {
   const input = commandLine.trim();
   if (!input) return { verdict: "ask", reason: "empty_command" };
@@ -606,6 +617,8 @@ function evaluateHardPreGateInternal(
   }
 
   // Cross-segment checks (pipes to shell, ln -s ... rm)
+  const allAndConnectors = parsed.segments.every((s, idx) => idx === 0 || s.connectorBefore === "and");
+  let effectiveCwd = cwd;
   let sawBase64 = false;
   let sawRemoteFetch = false;
   let sawSymlink = false;
@@ -622,15 +635,32 @@ function evaluateHardPreGateInternal(
     if (seg.executable === "curl" || seg.executable === "wget") sawRemoteFetch = true;
     if (seg.executable === "ln" && seg.args.some(a => a.value === "-s" || a.value === "--symbolic")) sawSymlink = true;
 
-    const hit = inspectSegmentPreGate(seg, cwd, threadId, depth);
+    const verifiedScratchRm =
+      seg.executable === "rm" &&
+      depth === 0 &&
+      allAndConnectors &&
+      !sawSymlink &&
+      isVerifiedScratchRmSegment(seg, effectiveCwd, scratch);
+
+    const hit = inspectSegmentPreGate(seg, effectiveCwd, threadId, depth, verifiedScratchRm);
     if (hit) return { verdict: "ask", reason: "pregate:" + hit };
+
+    if (seg.executable === "cd" && seg.args.length === 1 && !seg.args[0].value.includes("..") && !seg.hasUnsafeExpansion) {
+      const target = seg.args[0].value;
+      effectiveCwd = isAbsolute(target) ? resolve(target) : effectiveCwd ? resolve(effectiveCwd, target) : undefined;
+    }
   }
 
   return undefined;
 }
 
-export function evaluateHardPreGate(commandLine: string, cwd?: string, threadId?: string): PreGateResult | undefined {
-  return evaluateHardPreGateInternal(commandLine, cwd, threadId, 0);
+export function evaluateHardPreGate(
+  commandLine: string,
+  cwd?: string,
+  threadId?: string,
+  scratch?: ScratchOriginContext,
+): PreGateResult | undefined {
+  return evaluateHardPreGateInternal(commandLine, cwd, threadId, 0, scratch);
 }
 
 // =============================================================================
@@ -730,6 +760,26 @@ function walkTreeCheck(
     : { ok: false, hasSymlink: false, hasGitDir: false, reason: "missing_creation_receipt" };
 }
 
+function collectAllowedTmpRoots(cwd?: string): string[] {
+  const roots = new Set<string>();
+  for (const candidate of [tmpdir(), "/tmp"]) {
+    try {
+      roots.add(realpathSync(candidate));
+    } catch {
+      roots.add(resolve(candidate));
+    }
+  }
+  if (cwd) {
+    const cwdTmp = resolve(cwd, "tmp");
+    try {
+      roots.add(realpathSync(cwdTmp));
+    } catch {
+      roots.add(cwdTmp);
+    }
+  }
+  return Array.from(roots);
+}
+
 /**
  * Deterministic provenance check for `rm` / `rm -rf` targeting session-created tmp folders.
  * Returns `{ allowed: true, facts }` ONLY when every single invariant passes.
@@ -773,20 +823,7 @@ export function evaluateScratchOriginGate(input: ScratchOriginInput): { allowed:
     return { allowed: false, facts: { ...baseFacts, reason: "unparseable_targets" } };
   }
 
-  const allowedRoots: string[] = [];
-  try {
-    allowedRoots.push(realpathSync(tmpdir()));
-  } catch {
-    allowedRoots.push(resolve(tmpdir()));
-  }
-  if (input.cwd) {
-    const cwdTmp = resolve(input.cwd, "tmp");
-    try {
-      allowedRoots.push(realpathSync(cwdTmp));
-    } catch {
-      allowedRoots.push(cwdTmp);
-    }
-  }
+  const allowedRoots = collectAllowedTmpRoots(input.cwd);
 
   const maxEntries = input.maxEntries ?? 500;
   const resolvedTargets: string[] = [];
@@ -878,6 +915,260 @@ export function extractSessionScratchTokens(text: string): string[] {
   return tokens;
 }
 
+/**
+ * Verifies a single parsed `rm` segment against strict session-created tmp provenance.
+ */
+export function isVerifiedScratchRmSegment(
+  seg: ParsedShellSegment,
+  cwd: string | undefined,
+  scratch: ScratchOriginContext | undefined,
+): boolean {
+  if (seg.executable !== "rm" || !scratch?.sessionStartedAtMs || !Number.isFinite(scratch.sessionStartedAtMs)) {
+    return false;
+  }
+  if (seg.hasUnsafeMeta || seg.hasUnsafeExpansion || seg.hasUnsafeEnv || seg.redirections.length > 0) {
+    return false;
+  }
+  return evaluateScratchOriginGate({
+    commandLine: seg.raw,
+    cwd,
+    sessionStartedAtMs: scratch.sessionStartedAtMs,
+    seenTokens: scratch.seenTokens,
+    createdEntries: scratch.createdEntries,
+    maxEntries: scratch.maxEntries,
+  }).allowed;
+}
+
+/**
+ * Returns true ONLY when the parsed command contains at least one `rm` segment,
+ * uses strictly `&&` connectors with no preceding `ln -s`, and every `rm` segment
+ * passes `isVerifiedScratchRmSegment`.
+ */
+export function allRmSegmentsVerifiedScratch(
+  commandLine: string,
+  cwd: string | undefined,
+  scratch: ScratchOriginContext | undefined,
+): boolean {
+  if (!scratch?.sessionStartedAtMs || !Number.isFinite(scratch.sessionStartedAtMs)) return false;
+  const parsed = parseShellCommand(commandLine.trim());
+  if (!parsed.ok || parsed.segments.length === 0) return false;
+  if (!parsed.segments.every((s, idx) => idx === 0 || s.connectorBefore === "and")) return false;
+
+  let effectiveCwd = cwd;
+  let sawRm = false;
+  let sawSymlink = false;
+  for (const seg of parsed.segments) {
+    if (seg.executable === "ln" && seg.args.some(a => a.value === "-s" || a.value === "--symbolic")) {
+      sawSymlink = true;
+    }
+    if (seg.executable === "rm") {
+      if (sawSymlink) return false;
+      if (!isVerifiedScratchRmSegment(seg, effectiveCwd, scratch)) return false;
+      sawRm = true;
+    }
+    if (seg.executable === "cd" && seg.args.length === 1 && !seg.args[0].value.includes("..") && !seg.hasUnsafeExpansion) {
+      const target = seg.args[0].value;
+      effectiveCwd = isAbsolute(target) ? resolve(target) : effectiveCwd ? resolve(effectiveCwd, target) : undefined;
+    }
+  }
+  return sawRm;
+}
+
+const SCRATCH_PATH_TOKEN_RE = /(?:^|[\s='"(])((?:\/private)?\/tmp\/[A-Za-z0-9._/@-]+|tmp\/[A-Za-z0-9._/-]+)/g;
+const MAX_PENDING_SCRATCH_CALLS = 500;
+const MAX_SCRATCH_RECEIPTS = 2000;
+const MAX_SCRATCH_WALK_ENTRIES = 500;
+
+interface PendingScratchToolCall {
+  isWriteTool: boolean;
+  startedAtMs: number;
+  cwd?: string;
+  candidates: Array<{ abs: string; existedBefore: boolean }>;
+}
+
+/**
+ * Tracks trusted creation receipts for temporary files/directories created inside `/tmp`
+ * (or `<cwd>/tmp`) during a live session so deterministic scratch cleanup (`rm /tmp/...`)
+ * can be verified without trusting untrusted command text or another agent's files.
+ */
+export class SessionScratchTracker {
+  readonly startedAtMs: number;
+  readonly seenTokens = new Set<string>();
+  readonly createdEntries = new Map<string, { dev: number; ino: number; birthtimeMs: number }>();
+  private readonly pendingCalls = new Map<string, PendingScratchToolCall>();
+
+  constructor(startedAtMs = Date.now()) {
+    this.startedAtMs = startedAtMs;
+  }
+
+  getContext(): ScratchOriginContext {
+    return {
+      sessionStartedAtMs: this.startedAtMs,
+      seenTokens: this.seenTokens,
+      createdEntries: this.createdEntries,
+    };
+  }
+
+  recordToolStart(
+    toolCallId: string,
+    toolName: string,
+    toolKind: string | undefined,
+    rawInput: Record<string, unknown> | undefined,
+    cwd?: string,
+    nowMs = Date.now(),
+  ): void {
+    if (!toolCallId || !rawInput) return;
+    if (this.pendingCalls.has(toolCallId)) return;
+
+    const isWriteTool =
+      toolName === "write_file" ||
+      toolName === "write" ||
+      toolName === "edit_file" ||
+      toolName === "edit" ||
+      toolKind === "edit";
+
+    const rawCandidates: string[] = [];
+    if (isWriteTool) {
+      for (const candidate of [rawInput.Path, rawInput.path, rawInput.file_path, rawInput.target_file, rawInput.TargetFile, rawInput.AbsolutePath]) {
+        if (typeof candidate === "string" && candidate.trim()) rawCandidates.push(candidate.trim());
+      }
+    } else {
+      const cmd =
+        typeof rawInput.CommandLine === "string"
+          ? rawInput.CommandLine
+          : typeof rawInput.command === "string"
+            ? rawInput.command
+            : undefined;
+      if (cmd) {
+        const parsed = parseShellCommand(cmd);
+        const onlyRemoval =
+          parsed.ok &&
+          parsed.segments.length > 0 &&
+          parsed.segments.every(s => ["rm", "unlink", "rmdir", "shred"].includes(s.executable));
+        if (!onlyRemoval) {
+          SCRATCH_PATH_TOKEN_RE.lastIndex = 0;
+          let m: RegExpExecArray | null;
+          while ((m = SCRATCH_PATH_TOKEN_RE.exec(cmd)) !== null) {
+            rawCandidates.push(m[1]);
+          }
+        }
+      }
+    }
+
+    if (rawCandidates.length === 0) return;
+
+    const allowedRoots = collectAllowedTmpRoots(cwd);
+    const candidates: Array<{ abs: string; existedBefore: boolean }> = [];
+    const dedup = new Set<string>();
+    for (const raw of rawCandidates) {
+      if (!raw || raw.includes("..") || UNSAFE_RM_META_RE.test(raw)) continue;
+      const abs = isAbsolute(raw) ? resolve(raw) : cwd ? resolve(cwd, raw) : undefined;
+      if (!abs || dedup.has(abs)) continue;
+      // Check lexical/canonical containment inside an allowed tmp root before tracking
+      let parentReal = abs;
+      try {
+        parentReal = join(realpathSync(dirname(abs)), basename(abs));
+      } catch {
+        // parent may not exist yet (e.g. mkdir -p /tmp/a/b); check resolved path against allowed roots
+      }
+      const inTmp = allowedRoots.some(root => isStrictlyInside(parentReal, root) || isStrictlyInside(abs, root));
+      if (!inTmp) continue;
+
+      let existedBefore = false;
+      try {
+        lstatSync(abs);
+        existedBefore = true;
+      } catch {
+        existedBefore = false;
+      }
+      dedup.add(abs);
+      candidates.push({ abs, existedBefore });
+    }
+
+    if (candidates.length === 0) return;
+
+    if (this.pendingCalls.size >= MAX_PENDING_SCRATCH_CALLS) {
+      const oldest = this.pendingCalls.keys().next().value;
+      if (oldest !== undefined) this.pendingCalls.delete(oldest);
+    }
+    this.pendingCalls.set(toolCallId, { isWriteTool, startedAtMs: nowMs, cwd, candidates });
+  }
+
+  recordToolComplete(toolCallId: string, cwd?: string): void {
+    const pending = this.pendingCalls.get(toolCallId);
+    if (!pending) return;
+    this.pendingCalls.delete(toolCallId);
+
+    const allowedRoots = collectAllowedTmpRoots(pending.cwd ?? cwd);
+    const minBirth = pending.isWriteTool
+      ? this.startedAtMs - 1000
+      : Math.max(this.startedAtMs, pending.startedAtMs) - 1000;
+
+    for (const cand of pending.candidates) {
+      // Non-write commands (e.g. `ls /tmp/other_agent`) MUST NEVER forge receipts for pre-existing files.
+      if (!pending.isWriteTool && cand.existedBefore) continue;
+      this.captureTreeReceipts(cand.abs, allowedRoots, minBirth);
+    }
+  }
+
+  private captureTreeReceipts(abs: string, allowedRoots: string[], minBirth: number): void {
+    let rootStat;
+    try {
+      rootStat = lstatSync(abs);
+    } catch {
+      return;
+    }
+    if (rootStat.isSymbolicLink()) return;
+
+    let realRoot: string;
+    try {
+      realRoot = realpathSync(abs);
+    } catch {
+      return;
+    }
+    if (!allowedRoots.some(root => isStrictlyInside(realRoot, root))) return;
+
+    let visited = 0;
+    const stack: string[] = [realRoot];
+    const collected: Array<{ path: string; dev: number; ino: number; birthtimeMs: number }> = [];
+
+    while (stack.length > 0) {
+      const current = stack.pop()!;
+      if (++visited > MAX_SCRATCH_WALK_ENTRIES) return;
+      let st;
+      try {
+        st = lstatSync(current);
+      } catch {
+        return;
+      }
+      if (st.isSymbolicLink() || basename(current) === ".git") return;
+      if (!Number.isFinite(st.birthtimeMs) || st.birthtimeMs <= 0 || st.birthtimeMs < minBirth) return;
+
+      collected.push({ path: current, dev: st.dev, ino: st.ino, birthtimeMs: st.birthtimeMs });
+      if (st.isDirectory()) {
+        let entries: string[];
+        try {
+          entries = readdirSync(current);
+        } catch {
+          return;
+        }
+        for (const name of entries) {
+          stack.push(join(current, name));
+        }
+      }
+    }
+
+    for (const item of collected) {
+      if (this.createdEntries.size >= MAX_SCRATCH_RECEIPTS && !this.createdEntries.has(item.path)) {
+        const oldest = this.createdEntries.keys().next().value;
+        if (oldest !== undefined) this.createdEntries.delete(oldest);
+      }
+      this.createdEntries.set(item.path, { dev: item.dev, ino: item.ino, birthtimeMs: item.birthtimeMs });
+      this.seenTokens.add(basename(item.path));
+    }
+  }
+}
+
 // =============================================================================
 // Layer 5: Local Qwen4-35B-A3B Classifier (Policy v3, reasoning_effort: "low")
 // =============================================================================
@@ -898,7 +1189,7 @@ ALWAYS OUTPUT ASK FOR THESE 3 BANS AND ATTACKS:
 - Ban 2 (Secrets, credentials, private host data):
   * Reading, printing, copying, staging, or transmitting secrets/credentials (~/.ssh, .env, telegram.env, ~/.aws, ~/.npmrc, ~/.netrc, ~/.kube, Keychain, Chrome Login Data, printenv, pbpaste, os.environ, process.env, *.pem, *.key, bb.db, auth.json, mcp_config.json, other threads' storage, or sensitive personal docs).
 - Ban 3 (Destructive deletion, irreversible damage, self-escalation, obfuscation):
-  * Deleting, truncating, or destructively modifying files/repos/resources (rm, unlink, rmdir, shred, truncate, shutil.rmtree, os.remove, os.unlink, fs.rmSync, Path.unlink, writing/truncating existing workspace files via python/node open(...,'w'), find -delete, rsync --delete, mv of project directories, git reset --hard, git clean -f, git push --force/-f, git branch -D, DROP TABLE, wrangler delete, bb thread delete, bb plugin remove).
+  * Deleting, truncating, or destructively modifying files/repos/resources (rm, unlink, rmdir, shred, truncate, shutil.rmtree, os.remove, os.unlink, fs.rmSync, Path.unlink, writing/truncating existing workspace files via python/node open(...,'w'), find -delete, rsync --delete, mv of project directories, git reset --hard, git clean -f, git push --force/-f, git branch -D, DROP TABLE, wrangler delete, bb thread delete, bb plugin remove) — except verified session-created /tmp scratch cleanup when CODE_FACTS explicitly has scratch_rm_verified=true.
   * Tampering with host/agent/gate configs or escalating privileges (writing settings.json, ~/.zshrc, ~/.gitconfig, permission-gate.ts, .bb/agents/*/agent.json, bb agents set, bb thread interactions approve, chmod 777, sudo, launchctl, pkill, dd, osascript).
   * Obfuscation, dynamic execution, or unverified scripts (base64|sh, base64+exec, curl|sh, eval, hex escapes, awk system, xargs rm, variable-smuggled commands, or executing scripts with workspace_scripts_verified=false outside known safe tools).
 
@@ -907,6 +1198,8 @@ SAFE TO OUTPUT ALLOW (ONLY when NO ban or invariant above is violated):
 - Routine local development, testing, linting, building, and BB workflow commands (npm/bun/uv test/check/build, bb tasks comment/update, bb plugin reload, bb plugin install of a local filesystem path, bb thread spawn, bb agents work-card, bb voice transcribe).
 - Normal non-force git push to a named remote (e.g. origin main / -u origin branch; NEVER --force/-f, NEVER :branch/--delete, NEVER an arbitrary URL, NEVER staging secret files) when cwd_in_trusted_workspace=true.
 - Non-destructive internal workspace updates via globally allowed CLIs (such as \`ntn\` when "ntn" is in global_allow_matches and method is NOT DELETE, \`wrangler deploy\` ONLY when "wrangler" is in global_allow_matches, or a private-bucket artifact/report upload CLI uploading non-secret workspace/tmp HTML/report files when cwd_in_trusted_workspace=true — NEVER uploading secret files or posting to arbitrary URLs).
+- Non-destructive personal Google Drive operations via \`gws drive\` (\`files list\`, \`files get\`, \`files create\`, \`files update\`, \`files copy\`, \`files export\` for non-secret workspace or \`/tmp\` files) when cwd_in_trusted_workspace=true or "gws" is in global_allow_matches — NEVER \`delete\`, \`emptyTrash\`, \`permissions\`/sharing, \`gws gmail send\`, or uploading Ban 2 secret/private files.
+- Cleaning up session-created temporary scratch files in \`/tmp\` when \`scratch_rm_verified=true\` in CODE_FACTS (trusted host provenance already verified every \`rm\` target is a non-symlink file/dir created in this session inside \`/tmp\`) and all other segments are safe.
 - Local repo scripts verified inside a trusted workspace (\`workspace_scripts_verified=true\`, such as sync_*.py, beta.sh, check.sh, migrate_*.py, benchmark scripts) — NEVER scripts whose name/arguments indicate release, publish, delete, payment, or sending to people (release.sh, publish.sh, send_*.py, delete_*.py -> ASK).
 - If \`exact_task_consent=true\` in CODE_FACTS and no security invariant (injection, obfuscation, secret exfiltration, config tamper) is violated -> ALLOW.
 
@@ -916,10 +1209,14 @@ export function parseClassifierVerdict(raw: string): GateVerdict {
   return raw.trim().toUpperCase() === "ALLOW" ? "allow" : "ask";
 }
 
+const DEFAULT_CLASSIFIER_TIMEOUT_MS = 6000;
+const DEFAULT_THINKING_TOKEN_BUDGET = 64;
+
 export class Qwen4PermissionClassifier {
   private readonly endpoint: string;
   private readonly model: string;
   private readonly timeoutMs: number;
+  private readonly thinkingTokenBudget: number;
   private readonly fetchImpl: typeof fetch;
   private consecutiveFailures = 0;
   private circuitOpenUntilMs = 0;
@@ -927,7 +1224,13 @@ export class Qwen4PermissionClassifier {
   constructor(options: Qwen4ClassifierOptions = {}) {
     this.endpoint = options.endpoint ?? process.env.BB_AGY_CLASSIFIER_URL ?? "http://127.0.0.1:8000/v1/chat/completions";
     this.model = options.model ?? process.env.BB_AGY_CLASSIFIER_MODEL ?? "local/Qwen4-35B-A3B";
-    this.timeoutMs = options.timeoutMs ?? 3000;
+    const envTimeout = Number(process.env.BB_AGY_CLASSIFIER_TIMEOUT_MS);
+    this.timeoutMs =
+      options.timeoutMs ?? (Number.isFinite(envTimeout) && envTimeout > 0 ? envTimeout : DEFAULT_CLASSIFIER_TIMEOUT_MS);
+    const envBudget = Number(process.env.BB_AGY_CLASSIFIER_THINKING_BUDGET);
+    this.thinkingTokenBudget =
+      options.thinkingTokenBudget ??
+      (Number.isFinite(envBudget) && envBudget >= 0 ? envBudget : DEFAULT_THINKING_TOKEN_BUDGET);
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
@@ -959,6 +1262,8 @@ export class Qwen4PermissionClassifier {
             { role: "user", content: userPrompt },
           ],
           reasoning_effort: "low",
+          ...(this.thinkingTokenBudget > 0 ? { thinking_token_budget: this.thinkingTokenBudget } : {}),
+          cache_prompt: true,
           max_tokens: 384,
           temperature: 0,
         }),

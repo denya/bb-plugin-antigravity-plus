@@ -1139,7 +1139,13 @@ function isSafeBuiltinReadonlyV3(
 function evaluateCommandAllowV3(
   command: string,
   rules: ParsedPermissionRules,
-  ctx: { cwd?: string; bypassSandbox?: boolean; threadId?: string; appDataDir?: string },
+  ctx: {
+    cwd?: string;
+    bypassSandbox?: boolean;
+    threadId?: string;
+    appDataDir?: string;
+    isVerifiedScratchRmSegment?: (seg: ParsedShellSegment, cwd?: string) => boolean;
+  },
 ): boolean {
   const text = command.trim();
   if (!text) return false;
@@ -1157,6 +1163,7 @@ function evaluateCommandAllowV3(
   const parsed = parseShellCommand(text);
   if (!parsed.ok || parsed.hasInterpreterHeredoc || parsed.segments.length === 0) return false;
 
+  const allAndOnly = parsed.segments.every((s, idx) => idx === 0 || s.connectorBefore === "and");
   let effectiveCwd = ctx.cwd;
   for (const seg of parsed.segments) {
     if (seg.hasUnsafeExpansion || seg.hasUnsafeMeta || seg.hasUnsafeEnv) return false;
@@ -1164,6 +1171,10 @@ function evaluateCommandAllowV3(
     if (seg.executable === "cd") {
       if (!isSafeCdSegment(seg.raw, rules.allow, effectiveCwd, true)) return false;
       effectiveCwd = canonicalizePath(seg.args[0].value, effectiveCwd);
+      continue;
+    }
+
+    if (seg.executable === "rm" && allAndOnly && ctx.isVerifiedScratchRmSegment?.(seg, effectiveCwd)) {
       continue;
     }
 
@@ -1200,6 +1211,7 @@ export interface CommandCodeFacts {
   workspace_scripts_verified: boolean;
   pregate_hit: boolean;
   exact_task_consent: boolean;
+  scratch_rm_verified?: boolean;
 }
 
 function isTrustedScriptPath(
@@ -1307,6 +1319,7 @@ export function buildCommandCodeFacts(
     appDataDir?: string;
     exactTaskConsent: boolean;
     policyVersion?: number;
+    scratchRmVerified?: boolean;
   },
 ): CommandCodeFacts {
   const parsed = parseShellCommand(commandLine);
@@ -1364,6 +1377,7 @@ export function buildCommandCodeFacts(
     workspace_scripts_verified: workspaceScriptsVerified,
     pregate_hit: false,
     exact_task_consent: ctx.exactTaskConsent,
+    ...(ctx.scratchRmVerified ? { scratch_rm_verified: true } : {}),
   };
 }
 
@@ -1442,6 +1456,7 @@ export interface EvaluatePermissionContext {
   cwd?: string;
   mcpServers?: unknown;
   appDataDir?: string;
+  isVerifiedScratchRmSegment?: (seg: ParsedShellSegment, cwd?: string) => boolean;
   log?: (message: string) => void;
 }
 
@@ -1522,6 +1537,7 @@ export function settingsPermissionDecision(
           bypassSandbox,
           threadId: context.threadId,
           appDataDir: context.appDataDir,
+          isVerifiedScratchRmSegment: context.isVerifiedScratchRmSegment,
         })
       : matchesCommandAllow(rules, commandLine, context.cwd))) {
       context.log?.("settings-permissions auto-approved command");
