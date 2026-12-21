@@ -239,33 +239,34 @@ test('Full access enforces subagentsDisabled while auto-approving sandbox escape
     });
     assert.ok(competingTurn.error, `competing turn/start while a turn is active must fail: ${JSON.stringify(competingTurn)}`);
 
-    // 4. After the rejected turn/start, a queued turn/steer with flipped settings is still rejected, while the active turn's original settings succeed.
-    const changedSteer = await call('turn/steer', {
-      threadId: 'thread',
-      providerThreadId: started.result.providerThreadId,
-      expectedTurnId: 'turn-1',
-      clientRequestId: 'creq_23456789dd',
-      input: [{ type: 'text', text: 'flip policy' }],
-      options: {
-        ...askOptions,
-        providerOptions: { ...askOptions.providerOptions, autoApprove: true, promptOnSandboxEscape: false, subagentsDisabled: false },
-      },
-    });
-    assert.ok(changedSteer.error, `turn/steer changing policy must be rejected: ${JSON.stringify(changedSteer)}`);
-    assert.match(changedSteer.error.message, /Permission or subagent settings changed/i);
-
-    const sameSteer = await call('turn/steer', {
-      threadId: 'thread',
-      providerThreadId: started.result.providerThreadId,
-      expectedTurnId: 'turn-1',
-      clientRequestId: 'creq_23456789ee',
-      input: [{ type: 'text', text: 'keep policy' }],
-      options: askOptions,
-    });
+    // 4. After the rejected turn/start, a policy-changing turn/steer is accepted & queued (activates on input.accepted),
+    // and a concurrently queued turn/steer with askOptions restores ask mode when its input.accepted fires.
+    const [changedSteer, sameSteer] = await Promise.all([
+      call('turn/steer', {
+        threadId: 'thread',
+        providerThreadId: started.result.providerThreadId,
+        expectedTurnId: 'turn-1',
+        clientRequestId: 'creq_23456789dd',
+        input: [{ type: 'text', text: 'flip policy' }],
+        options: {
+          ...askOptions,
+          providerOptions: { ...askOptions.providerOptions, autoApprove: true, promptOnSandboxEscape: false, subagentsDisabled: false },
+        },
+      }),
+      call('turn/steer', {
+        threadId: 'thread',
+        providerThreadId: started.result.providerThreadId,
+        expectedTurnId: 'turn-1',
+        clientRequestId: 'creq_23456789ee',
+        input: [{ type: 'text', text: 'keep policy' }],
+        options: askOptions,
+      }),
+    ]);
+    assert.ok(changedSteer.result, `turn/steer changing policy must be accepted and queued: ${JSON.stringify(changedSteer)}`);
     assert.ok(sameSteer.result, `turn/steer with unchanged policy must succeed: ${JSON.stringify(sameSteer)}`);
 
-    reply(pendingPrompt.id, { decision: 'allow_once', grantedPermissions: null });
-    // The queued steer runs within the same open turn right after the first prompt finishes; resolve its prompt before turn.boundary.
+    // changedSteer cancels pendingPrompt and auto-approves its own prompt on input.accepted,
+    // then sameSteer prompts under restored askOptions.
     const steeredPrompt = await waitFor(m => messages.indexOf(m) > messages.indexOf(pendingPrompt) && m.method === 'interaction/request');
     reply(steeredPrompt.id, { decision: 'allow_once', grantedPermissions: null });
     const afterSteeredPrompt = messages.indexOf(steeredPrompt);

@@ -1,4 +1,4 @@
-import { BoundedSet } from "./runtime-primitives.ts";
+import { BoundedMap, BoundedSet } from "./runtime-primitives.ts";
 import {
   threadStartParamsSchema,
   threadResumeParamsSchema,
@@ -50,10 +50,27 @@ export interface ThreadPolicy {
 }
 
 export interface PendingSubagentPolicyInput {
-  readonly method: "thread/start" | "thread/resume" | "thread/fork" | "turn/start";
+  readonly method: "thread/start" | "thread/resume" | "thread/fork" | "turn/start" | "turn/steer";
   readonly threadId: string;
   readonly requestOptions: Record<string, unknown> | undefined;
   readonly wireDowngradedFromFull: boolean;
+  readonly clientRequestId?: string;
+}
+
+const MAX_SESSION_GRANTS_PER_THREAD = 256;
+const MAX_PENDING_SESSION_APPROVALS = 512;
+const GENERIC_SESSION_GRANT_TOOLS = new Set([
+  "",
+  "tool",
+  "call_mcp_tool",
+  "bb_call_tool",
+  "bb_mcp_call_tool",
+]);
+
+interface PendingSessionApproval {
+  readonly threadId: string;
+  readonly grantKey: string;
+  readonly injectedSessionDecision: boolean;
 }
 
 export type ApprovalDecision =
@@ -170,7 +187,9 @@ function resolveNextPolicy(
       : wireDowngradedOnThisRequest
         ? true
         : (preservePrevious && rawPermissionMode === undefined && previousPolicy?.permissionMode === "full") ||
-            (method === "turn/steer" && previousPolicy?.permissionMode === "full")
+            (method === "turn/steer" &&
+              previousPolicy?.permissionMode === "full" &&
+              subagentsEnabled === previousPolicy.subagentsEnabled)
           ? previousPolicy.wireDowngradedFromFull === true
           : false;
   const approvalMode = resolveApprovalMode(
@@ -197,21 +216,6 @@ function policiesMatch(left: ThreadPolicy, right: ThreadPolicy): boolean {
     left.approvalMode.kind === right.approvalMode.kind &&
     left.permissionMode === right.permissionMode &&
     left.permissionEscalation === right.permissionEscalation
-  );
-}
-
-/**
- * BB sets `permissionEscalation: "deny"` on system/agent-initiated turns (e.g. child-thread
- * notifications) and `"ask"` when the user steers that running turn. Allow user steers on an
- * unattended turn when `permissionMode` and `subagentsEnabled` are unchanged; `turn/steer` never
- * mutates the active turn's `previousPolicy`.
- */
-function isUserSteerOnUnattendedTurn(previous: ThreadPolicy, next: ThreadPolicy): boolean {
-  return (
-    previous.permissionEscalation === "deny" &&
-    next.permissionEscalation === "ask" &&
-    previous.permissionMode === next.permissionMode &&
-    previous.subagentsEnabled === next.subagentsEnabled
   );
 }
 
@@ -329,9 +333,54 @@ function transformOutboundRequest(
   return { line: JSON.stringify(transformed), parsed: transformed, wireDowngradedFromFull: downgradeWireFromFull };
 }
 
+function computeSessionGrantKey(subject: Record<string, unknown>): string | null {
+  if (subject.kind === "tool_use") {
+    const tool = typeof subject.tool === "string" ? subject.tool.trim() : "";
+    if (GENERIC_SESSION_GRANT_TOOLS.has(tool)) return null;
+    if (tool.startsWith("mcp_")) return `tool_use:mcp:${tool}`;
+    const presentation = isRecord(subject.presentation) ? subject.presentation : null;
+    const title = typeof presentation?.title === "string" ? presentation.title.trim() : "";
+    return `tool_use:${tool}\0${title}`;
+  }
+  if (subject.kind === "command") {
+    const command = typeof subject.command === "string" ? subject.command.trim() : "";
+    if (!command) return null;
+    const cwd = typeof subject.cwd === "string" ? subject.cwd.trim() : "";
+    return `command:${cwd}\0${command}`;
+  }
+  if (subject.kind === "file_change") {
+    const writeScope = typeof subject.writeScope === "string" ? subject.writeScope.trim() : "";
+    if (!writeScope) return null;
+    return `file_change:${writeScope}`;
+  }
+  return null;
+}
+
 export function createSubagentController(options: { replyToBridge?: (line: string) => void } = {}) {
   const policies = new Map<string, ThreadPolicy>();
   const releasedDisabledThreads = new BoundedSet<string>(512);
+  const sessionGrantsByThread = new Map<string, BoundedSet<string>>();
+  const pendingSessionApprovals = new BoundedMap<string | number, PendingSessionApproval>(MAX_PENDING_SESSION_APPROVALS);
+
+  function clearSessionGrantsForThread(threadId: string): void {
+    sessionGrantsByThread.delete(threadId);
+    for (const [id, entry] of pendingSessionApprovals) {
+      if (entry.threadId === threadId) pendingSessionApprovals.delete(id);
+    }
+  }
+
+  function addSessionGrant(threadId: string, grantKey: string): void {
+    let grants = sessionGrantsByThread.get(threadId);
+    if (!grants) {
+      grants = new BoundedSet<string>(MAX_SESSION_GRANTS_PER_THREAD);
+      sessionGrantsByThread.set(threadId, grants);
+    }
+    grants.add(grantKey);
+  }
+
+  function hasSessionGrant(threadId: string, grantKey: string): boolean {
+    return sessionGrantsByThread.get(threadId)?.has(grantKey) === true;
+  }
 
   function isSubagentsDisabled(threadId: string): boolean {
     return policies.get(threadId)?.subagentsEnabled === false;
@@ -348,11 +397,13 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
   function clearThread(threadId: string): void {
     policies.delete(threadId);
     releasedDisabledThreads.delete(threadId);
+    clearSessionGrantsForThread(threadId);
   }
 
   function onThreadStop(threadId: string): void {
     if (isSubagentsDisabled(threadId)) releasedDisabledThreads.add(threadId);
     policies.delete(threadId);
+    clearSessionGrantsForThread(threadId);
   }
 
   function commitPolicyInput(input: PendingSubagentPolicyInput): ThreadPolicy {
@@ -429,30 +480,65 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
     );
 
     // Queued turn/steer arrives while the current turn can still have pending approvals.
-    // Never mutate the active turn's policy; reject steers that change approval or subagent settings.
+    // Never mutate the active turn's policy immediately; transform the outbound steer with its
+    // target policy and return a deferred policyInput so host.ts activates it on `input.accepted`.
     if (method === "turn/steer") {
-      if (
-        previousPolicy &&
-        !policiesMatch(previousPolicy, nextPolicy) &&
-        !isUserSteerOnUnattendedTurn(previousPolicy, nextPolicy)
-      ) {
-        const safeOutbound = transformOutboundRequest(line, request, params, previousPolicy);
+      const clientRequestId =
+        typeof params.clientRequestId === "string" && params.clientRequestId.length > 0
+          ? params.clientRequestId
+          : undefined;
+      if (!previousPolicy || policiesMatch(previousPolicy, nextPolicy)) {
+        const effective = previousPolicy ?? nextPolicy;
+        const outbound = transformOutboundRequest(line, request, params, effective);
+        const policyInput: PendingSubagentPolicyInput | undefined =
+          clientRequestId !== undefined
+            ? {
+                method: "turn/steer",
+                threadId,
+                requestOptions,
+                wireDowngradedFromFull: outbound.wireDowngradedFromFull,
+                clientRequestId,
+              }
+            : undefined;
         return {
-          line: safeOutbound.line,
-          parsed: safeOutbound.parsed,
-          providerSubagentsEnabled: previousPolicy.subagentsEnabled,
-          ...(hasJsonRpcId(request.id)
-            ? { policyError: { id: request.id, message: STEER_POLICY_CHANGE_ERROR } }
-            : {}),
+          line: outbound.line,
+          parsed: outbound.parsed,
+          providerSubagentsEnabled: effective.subagentsEnabled,
+          ...(policyInput ? { policyInput } : {}),
           commit: noop,
         };
       }
-      const effective = previousPolicy ?? nextPolicy;
-      const outbound = transformOutboundRequest(line, request, params, effective);
+      const providerOptions = isRecord(requestOptions?.providerOptions) ? requestOptions.providerOptions : undefined;
+      const hasExplicitSubagentsSetting =
+        typeof providerOptions?.providerSubagentsEnabled === "boolean" ||
+        typeof providerOptions?.subagentsDisabled === "boolean";
+      const outboundPolicy: ThreadPolicy =
+        !hasExplicitSubagentsSetting &&
+        nextPolicy.subagentsEnabled &&
+        prepareOptions?.pendingSubagentsDisabled
+          ? {
+              ...nextPolicy,
+              subagentsEnabled: false,
+              approvalMode: nextPolicy.permissionMode === "full" ? { kind: "restricted-full" } : nextPolicy.approvalMode,
+            }
+          : nextPolicy;
+      const outbound = transformOutboundRequest(line, request, params, outboundPolicy);
+      const policyInput: PendingSubagentPolicyInput = {
+        method: "turn/steer",
+        threadId,
+        requestOptions,
+        wireDowngradedFromFull: outbound.wireDowngradedFromFull,
+        ...(clientRequestId !== undefined ? { clientRequestId } : {}),
+      };
+      const effectiveNextPolicy = outbound.wireDowngradedFromFull
+        ? resolveNextPolicy(method, requestOptions, previousPolicy, releasedDisabledThreads.has(threadId), true)
+        : nextPolicy;
       return {
         line: outbound.line,
         parsed: outbound.parsed,
-        providerSubagentsEnabled: effective.subagentsEnabled,
+        providerSubagentsEnabled: outboundPolicy.subagentsEnabled,
+        nextPolicy: effectiveNextPolicy,
+        policyInput,
         commit: noop,
       };
     }
@@ -537,9 +623,8 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
     const envelope = parseApprovalEnvelope(message);
     if (!envelope) return { kind: "forward" };
     const policy = policies.get(envelope.threadId) ?? fallbackPolicyForThread?.(envelope.threadId);
-    if (!policy) return { kind: "forward" };
 
-    if (!policy.subagentsEnabled && isNativeSubagentSubject(envelope.subject)) {
+    if (policy && !policy.subagentsEnabled && isNativeSubagentSubject(envelope.subject)) {
       if (envelope.availableDecisions.includes("deny")) return { kind: "deny" };
       if (policy.approvalMode.kind === "restricted-full") {
         return { kind: "deny-error", message: SUBAGENTS_DISABLED_ERROR };
@@ -547,20 +632,80 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
       return { kind: "forward" };
     }
 
-    switch (policy.approvalMode.kind) {
-      case "ask":
-        return { kind: "forward" };
-      case "auto-in-sandbox":
-        if (isSandboxEscape?.(envelope.payload, envelope.threadId)) return { kind: "forward" };
-        return allowDecisionForPayload(envelope.payload, envelope.subject, envelope.availableDecisions);
-      case "auto-all":
-      case "restricted-full":
-        return allowDecisionForPayload(envelope.payload, envelope.subject, envelope.availableDecisions);
-      default: {
-        const _exhaustive: never = policy.approvalMode;
-        return _exhaustive;
+    if (policy) {
+      switch (policy.approvalMode.kind) {
+        case "ask":
+          break;
+        case "auto-in-sandbox":
+          if (isSandboxEscape?.(envelope.payload, envelope.threadId)) return { kind: "forward" };
+          return allowDecisionForPayload(envelope.payload, envelope.subject, envelope.availableDecisions);
+        case "auto-all":
+        case "restricted-full":
+          return allowDecisionForPayload(envelope.payload, envelope.subject, envelope.availableDecisions);
+        default: {
+          const _exhaustive: never = policy.approvalMode;
+          return _exhaustive;
+        }
       }
     }
+
+    if (!isSandboxEscape?.(envelope.payload, envelope.threadId)) {
+      const grantKey = computeSessionGrantKey(envelope.subject);
+      if (grantKey !== null && hasSessionGrant(envelope.threadId, grantKey)) {
+        return allowDecisionForPayload(envelope.payload, envelope.subject, envelope.availableDecisions);
+      }
+    }
+
+    return { kind: "forward" };
+  }
+
+  /**
+   * Ensures eligible non-sandbox-escape approval cards expose `allow_for_session` and tracks the
+   * request ID so a user's `allow_for_session` reply caches a thread-scoped session grant.
+   */
+  function prepareApprovalForClient(
+    message: unknown,
+    isSandboxEscape?: (payload: Record<string, unknown>, threadId: string) => boolean,
+  ): boolean {
+    const envelope = parseApprovalEnvelope(message);
+    if (!envelope) return false;
+    if (isSandboxEscape?.(envelope.payload, envelope.threadId)) return false;
+    if (!envelope.availableDecisions.includes("allow_once")) return false;
+    if (allowDecisionForPayload(envelope.payload, envelope.subject, envelope.availableDecisions).kind !== "allow") {
+      return false;
+    }
+    const grantKey = computeSessionGrantKey(envelope.subject);
+    if (grantKey === null) return false;
+
+    const alreadyOffered = envelope.availableDecisions.includes("allow_for_session");
+    pendingSessionApprovals.set(envelope.id, {
+      threadId: envelope.threadId,
+      grantKey,
+      injectedSessionDecision: !alreadyOffered,
+    });
+    if (alreadyOffered) return false;
+
+    const allowOnceIndex = envelope.availableDecisions.indexOf("allow_once");
+    const nextDecisions = [...envelope.availableDecisions];
+    nextDecisions.splice(allowOnceIndex + 1, 0, "allow_for_session");
+    envelope.payload.availableDecisions = nextDecisions;
+    return true;
+  }
+
+  /**
+   * Inspects a JSON-RPC approval response from BB UI. Records a session grant on `allow_for_session`
+   * and rewrites synthetically offered `allow_for_session` decisions back to `allow_once` for the SDK.
+   */
+  function handleApprovalResponse(parsed: unknown, line: string): string {
+    if (!isRecord(parsed) || parsed.method !== undefined || !hasJsonRpcId(parsed.id)) return line;
+    const pending = pendingSessionApprovals.get(parsed.id);
+    if (!pending) return line;
+    pendingSessionApprovals.delete(parsed.id);
+    const result = isRecord(parsed.result) ? parsed.result : null;
+    if (result?.decision !== "allow_for_session") return line;
+    addSessionGrant(pending.threadId, pending.grantKey);
+    if (!pending.injectedSessionDecision) return line;
+    return JSON.stringify({ ...parsed, result: { ...result, decision: "allow_once" } });
   }
 
   function interceptSubagentApprovalMessage(message: unknown): boolean {
@@ -607,6 +752,9 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
     isSubagentApprovalForDisabledThread,
     isBlockedSubagentApproval,
     decideApproval,
+    prepareApprovalForClient,
+    handleApprovalResponse,
+    hasSessionGrant,
     interceptSubagentApproval,
     interceptSubagentApprovalMessage,
     clearThread,
@@ -616,6 +764,8 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
     dispose() {
       policies.clear();
       releasedDisabledThreads.clear();
+      sessionGrantsByThread.clear();
+      pendingSessionApprovals.clear();
     },
   };
 }

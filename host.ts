@@ -484,12 +484,24 @@ function isPolicyCommitMethod(method: string | undefined): method is PolicyCommi
   return method !== undefined && POLICY_COMMIT_METHODS.has(method as PolicyCommitMethod);
 }
 const MAX_PENDING_POLICY_COMMITS = 512;
+const MAX_QUEUED_STEER_POLICIES_PER_THREAD = 64;
 interface PendingPolicyRequest {
   readonly id: string | number;
   readonly method: PolicyCommitMethod;
   readonly threadId: string;
   readonly subagentInput?: PendingSubagentPolicyInput;
   readonly initialSubagentPolicy?: ThreadPolicy;
+  readonly metadata: PendingHostMetadataInput;
+}
+interface PendingSteerPolicy {
+  readonly threadId: string;
+  readonly clientRequestId?: string;
+  readonly subagentInput: PendingSubagentPolicyInput;
+  readonly metadata: PendingHostMetadataInput;
+}
+interface QueuedSteerPolicy {
+  readonly clientRequestId: string;
+  readonly subagentInput: PendingSubagentPolicyInput;
   readonly metadata: PendingHostMetadataInput;
 }
 interface PendingThreadTeardown {
@@ -499,6 +511,8 @@ interface PendingThreadTeardown {
 }
 const pendingPolicyRequestsByThread = new Map<string, PendingPolicyRequest[]>();
 const pendingPolicyThreadByRequestId = new BoundedMap<string | number, string>(MAX_PENDING_POLICY_COMMITS);
+const pendingSteerPoliciesByRequestId = new BoundedMap<string | number, PendingSteerPolicy>(MAX_PENDING_POLICY_COMMITS);
+const queuedSteerPoliciesByThread = new Map<string, QueuedSteerPolicy[]>();
 const pendingThreadTeardowns = new BoundedMap<string | number, PendingThreadTeardown>(MAX_PENDING_POLICY_COMMITS);
 
 function commitThreadTeardown({ method, threadId, request }: PendingThreadTeardown): string[] {
@@ -557,8 +571,61 @@ function commitPendingPolicyRequest(requestId: string | number): void {
   if (queue.length === 0) pendingPolicyRequestsByThread.delete(threadId);
   const accepted = committed[committed.length - 1];
   if (!accepted) return;
+  queuedSteerPoliciesByThread.delete(accepted.threadId);
   if (accepted.subagentInput) subagentController.commitPolicyInput(accepted.subagentInput);
   applyHostThreadMetadataInput(accepted.threadId, accepted.metadata);
+}
+
+function enqueueSteerPolicy(threadId: string, entry: QueuedSteerPolicy): void {
+  let queue = queuedSteerPoliciesByThread.get(threadId);
+  if (!queue) {
+    queue = [];
+    queuedSteerPoliciesByThread.set(threadId, queue);
+  }
+  queue.push(entry);
+  if (queue.length > MAX_QUEUED_STEER_POLICIES_PER_THREAD) {
+    queue.splice(0, queue.length - MAX_QUEUED_STEER_POLICIES_PER_THREAD);
+  }
+}
+
+function stagePendingSteerPolicy(requestId: string | number, entry: PendingSteerPolicy): void {
+  pendingSteerPoliciesByRequestId.set(requestId, entry);
+}
+
+function promotePendingSteerPolicy(requestId: string | number): void {
+  const pending = pendingSteerPoliciesByRequestId.get(requestId);
+  if (!pending) return;
+  pendingSteerPoliciesByRequestId.delete(requestId);
+  if (pending.clientRequestId) {
+    enqueueSteerPolicy(pending.threadId, {
+      clientRequestId: pending.clientRequestId,
+      subagentInput: pending.subagentInput,
+      metadata: pending.metadata,
+    });
+  }
+}
+
+function discardPendingSteerPolicy(requestId: string | number): void {
+  pendingSteerPoliciesByRequestId.delete(requestId);
+}
+
+function activateQueuedSteerPolicy(threadId: string, clientRequestId: string): void {
+  const queue = queuedSteerPoliciesByThread.get(threadId);
+  if (!queue || queue.length === 0) return;
+  const index = queue.findIndex(entry => entry.clientRequestId === clientRequestId);
+  if (index === -1) return;
+  const activated = queue.splice(0, index + 1)[index];
+  if (queue.length === 0) queuedSteerPoliciesByThread.delete(threadId);
+  if (!activated) return;
+  subagentController.commitPolicyInput(activated.subagentInput);
+  applyHostThreadMetadataInput(threadId, activated.metadata);
+}
+
+function clearSteerPoliciesForThread(threadId: string): void {
+  queuedSteerPoliciesByThread.delete(threadId);
+  for (const [id, entry] of pendingSteerPoliciesByRequestId) {
+    if (entry.threadId === threadId) pendingSteerPoliciesByRequestId.delete(id);
+  }
 }
 
 /** Drops a single rejected, throwing, or evicted pending policy entry without touching accepted state. */
@@ -590,6 +657,7 @@ function processBridgeOutputLine(line: string): string[] {
     nativeAutoOffered.delete(message.params.threadId);
   }
   if (interceptApprovalMessage(message)) return [];
+  const approvalChanged = subagentController.prepareApprovalForClient(message, isSandboxEscapeApproval);
   // Run profileBindings before settling policy commits and sessionInstructions so a reply
   // rewritten into STATE_ERROR or MISMATCH discards pending policy and preserves releasedThreads.
   const profileChanged = getProfileBindings().processStdoutMessage(message);
@@ -602,8 +670,10 @@ function processBridgeOutputLine(line: string): string[] {
   ) {
     if (message.error) {
       discardPendingPolicyRequest(message.id);
+      discardPendingSteerPolicy(message.id);
     } else {
       commitPendingPolicyRequest(message.id);
+      promotePendingSteerPolicy(message.id);
     }
     const pendingTeardown = pendingThreadTeardowns.get(message.id);
     if (pendingTeardown) {
@@ -622,6 +692,13 @@ function processBridgeOutputLine(line: string): string[] {
   let streamChanged = false;
   const params = message?.params;
   if (message?.method === "thread/delta" && typeof params?.threadId === "string" && Array.isArray(params.deltas)) {
+    for (const delta of params.deltas) {
+      if (delta?.kind === "input.accepted" && typeof delta.clientRequestId === "string") {
+        activateQueuedSteerPolicy(params.threadId, delta.clientRequestId);
+      } else if (delta?.kind === "turn.boundary") {
+        queuedSteerPoliciesByThread.delete(params.threadId);
+      }
+    }
     tasksChanged = getBackgroundTaskTracker().processStdoutMessage(message);
     const ordered = closeOpenAssistantStream(params.threadId, params.deltas, openAssistantStreams);
     const quotaChecked = getQuotaLimits().processDeltas(params.threadId, ordered);
@@ -650,7 +727,7 @@ function processBridgeOutputLine(line: string): string[] {
       notifyThreadLifecycle("onSessionEnded", params.threadId);
     }
   }
-  const responseLine = profileChanged || modesChanged || descriptionsChanged || compactionChanged || tasksChanged || streamChanged
+  const responseLine = profileChanged || approvalChanged || modesChanged || descriptionsChanged || compactionChanged || tasksChanged || streamChanged
     ? JSON.stringify(message)
     : line;
   return teardownDeltaLines.length > 0 ? [...teardownDeltaLines, responseLine] : [responseLine];
@@ -683,6 +760,7 @@ const hostThreadCollections = [
 function clearHostThread(threadId: string): void {
   for (const collection of hostThreadCollections) collection.delete(threadId);
   clearPendingPolicyRequestsForThread(threadId);
+  clearSteerPoliciesForThread(threadId);
 }
 const hostThreadState: ThreadLifecycle = {
   onThreadStop: clearHostThread,
@@ -692,6 +770,8 @@ const hostThreadState: ThreadLifecycle = {
     for (const collection of hostThreadCollections) collection.clear();
     pendingPolicyRequestsByThread.clear();
     pendingPolicyThreadByRequestId.clear();
+    pendingSteerPoliciesByRequestId.clear();
+    queuedSteerPoliciesByThread.clear();
     pendingThreadTeardowns.clear();
     unscopedSandboxEscapeIds.clear();
   },
@@ -847,11 +927,17 @@ export const experimental_providerBridge = {
     const emptyImageError = findEmptyLocalImageError(parsed);
     if (emptyImageError) return writeRequestError(emptyImageError);
 
-    const request = parsed as { id?: unknown; method?: unknown; params?: { threadId?: unknown } } | null;
+    const request = parsed as { id?: unknown; method?: unknown; params?: { threadId?: unknown }; result?: unknown; error?: unknown } | null;
     const method = typeof request?.method === "string" ? request.method : undefined;
     const id = request?.id;
     const hasRequestId = typeof id === "string" || typeof id === "number";
     const threadId = typeof request?.params?.threadId === "string" ? request.params.threadId : undefined;
+    // Inbound JSON-RPC responses from BB UI (e.g. interaction/request approval decisions).
+    if (!method && hasRequestId && request && ("result" in request || "error" in request)) {
+      const outboundResponseLine = subagentController.handleApprovalResponse(parsed, line);
+      experimental_acpProviderBridge.handleLine(outboundResponseLine);
+      return;
+    }
     // Defer destructive request-form thread/stop and thread/discard teardown until the SDK accepts it;
     // notification-form messages (no id) never receive a reply and release immediately.
     if ((method === "thread/stop" || method === "thread/discard") && threadId !== undefined) {
@@ -880,6 +966,7 @@ export const experimental_providerBridge = {
     if (profileError) return writeRequestError(profileError);
 
     let stagedPendingPolicy = false;
+    let stagedPendingSteer = false;
     try {
       // Phase 2: pure enrichment against accepted thread state (never mutating live maps).
       const defaults = applyAntigravityDefaults(line, parsed);
@@ -919,6 +1006,22 @@ export const experimental_providerBridge = {
           preparedSubagent.commit();
           applyHostThreadMetadataInput(threadId, metadataInput, { clearNativeAuto: true });
         }
+      } else if (threadId !== undefined && method === "turn/steer" && preparedSubagent.policyInput) {
+        if (hasRequestId) {
+          stagePendingSteerPolicy(id, {
+            threadId,
+            clientRequestId: preparedSubagent.policyInput.clientRequestId,
+            subagentInput: preparedSubagent.policyInput,
+            metadata: metadataInput,
+          });
+          stagedPendingSteer = true;
+        } else if (preparedSubagent.policyInput.clientRequestId) {
+          enqueueSteerPolicy(threadId, {
+            clientRequestId: preparedSubagent.policyInput.clientRequestId,
+            subagentInput: preparedSubagent.policyInput,
+            metadata: metadataInput,
+          });
+        }
       }
       const outboundLine = mapPromptMode(
         enriched === null ? line : JSON.stringify(enriched),
@@ -935,6 +1038,7 @@ export const experimental_providerBridge = {
       experimental_acpProviderBridge.handleLine(outboundLine);
     } catch (error) {
       if (stagedPendingPolicy && hasRequestId) discardPendingPolicyRequest(id);
+      if (stagedPendingSteer && hasRequestId) discardPendingSteerPolicy(id);
       if (!hasRequestId) throw error;
       profile.rollbackPending(id);
       sessionInstructions?.rollbackPending(id, proxyStateDir);

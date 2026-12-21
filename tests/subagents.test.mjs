@@ -143,13 +143,15 @@ test('Full access with subagentsDisabled downgrades bridge options, preserves re
   assert.equal(matchingSteer.policyError, undefined);
   assert.equal(matchingSteer.parsed.params.options.permissionMode, 'accept-edits');
 
-  // Steer that re-enables subagents or changes permissionMode is rejected and leaves active policy intact.
+  // Steer that re-enables subagents or changes permissionMode is allowed without error,
+  // transforms outbound with the target policy, and leaves active policy intact until committed on input.accepted.
   const changedSteer = c.prepareRequest(JSON.stringify({
     jsonrpc: '2.0',
     id: 3,
     method: 'turn/steer',
     params: {
       threadId: 'full-t',
+      clientRequestId: 'creq-steer-1',
       options: {
         permissionMode: 'full',
         permissionScope: 'full',
@@ -159,15 +161,20 @@ test('Full access with subagentsDisabled downgrades bridge options, preserves re
       },
     },
   }));
-  assert.deepEqual(changedSteer.policyError, {
-    id: 3,
-    message: 'Permission or subagent settings changed. Wait for the current turn to finish, then send this input as a new turn.',
-  });
+  assert.equal(changedSteer.policyError, undefined);
+  assert.equal(changedSteer.parsed.params.options.permissionMode, 'full');
+  assert.equal(changedSteer.policyInput?.method, 'turn/steer');
+  assert.equal(changedSteer.policyInput?.clientRequestId, 'creq-steer-1');
   changedSteer.commit();
   assert.equal(c.isSubagentsDisabled('full-t'), true);
   assert.equal(c.usesRestrictedFullAccess('full-t'), true);
+  // Once input.accepted fires in host.ts, committing policyInput activates the steered policy.
+  c.commitPolicyInput(changedSteer.policyInput);
+  assert.equal(c.isSubagentsDisabled('full-t'), false);
+  assert.equal(c.usesRestrictedFullAccess('full-t'), false);
 
-  // Even an id-less policy-changing steer keeps the previous restricted-full outbound downgrade.
+  // Restore restricted-full for the id-less steer check.
+  c.rememberAndTransformRequest(fullStart);
   const idlessSteer = c.prepareRequest(JSON.stringify({
     jsonrpc: '2.0',
     method: 'turn/steer',
@@ -183,7 +190,7 @@ test('Full access with subagentsDisabled downgrades bridge options, preserves re
     },
   }));
   assert.equal(idlessSteer.policyError, undefined);
-  assert.equal(idlessSteer.parsed.params.options.permissionMode, 'accept-edits');
+  assert.equal(c.usesRestrictedFullAccess('full-t'), true);
 
   // thread/fork with Full access and subagentsDisabled also applies restricted-full to the child thread.
   const forked = c.rememberAndTransformRequest(JSON.stringify({
@@ -243,13 +250,15 @@ test('user turn/steer (permissionEscalation=ask) is allowed on system/agent-init
   assert.equal(userSteerAuto.policyError, undefined);
   assert.equal(c.getThreadPolicy('auto-unattended')?.permissionEscalation, 'deny');
 
-  // Changing permissionMode or subagentsDisabled during user steer on an unattended turn is still rejected.
+  // Changing permissionMode or subagentsDisabled during user steer on an unattended turn
+  // is allowed (staged as deferred policyInput) without mutating the active turn's policy.
   const modeChangeSteer = c.prepareRequest(JSON.stringify({
     jsonrpc: '2.0',
     id: 12,
     method: 'turn/steer',
     params: {
       threadId: 'auto-unattended',
+      clientRequestId: 'creq-mode-change',
       options: {
         permissionMode: 'accept-edits',
         permissionScope: 'workspace',
@@ -259,10 +268,9 @@ test('user turn/steer (permissionEscalation=ask) is allowed on system/agent-init
       },
     },
   }));
-  assert.deepEqual(modeChangeSteer.policyError, {
-    id: 12,
-    message: 'Permission or subagent settings changed. Wait for the current turn to finish, then send this input as a new turn.',
-  });
+  assert.equal(modeChangeSteer.policyError, undefined);
+  assert.equal(modeChangeSteer.policyInput?.clientRequestId, 'creq-mode-change');
+  assert.equal(c.getThreadPolicy('auto-unattended')?.permissionMode, 'auto');
 
   const subagentChangeSteer = c.prepareRequest(JSON.stringify({
     jsonrpc: '2.0',
@@ -270,6 +278,7 @@ test('user turn/steer (permissionEscalation=ask) is allowed on system/agent-init
     method: 'turn/steer',
     params: {
       threadId: 'auto-unattended',
+      clientRequestId: 'creq-subagent-change',
       options: {
         permissionMode: 'auto',
         permissionScope: 'workspace',
@@ -279,10 +288,9 @@ test('user turn/steer (permissionEscalation=ask) is allowed on system/agent-init
       },
     },
   }));
-  assert.deepEqual(subagentChangeSteer.policyError, {
-    id: 13,
-    message: 'Permission or subagent settings changed. Wait for the current turn to finish, then send this input as a new turn.',
-  });
+  assert.equal(subagentChangeSteer.policyError, undefined);
+  assert.equal(subagentChangeSteer.policyInput?.clientRequestId, 'creq-subagent-change');
+  assert.equal(c.isSubagentsDisabled('auto-unattended'), false);
 
   // Accept-edits mode with autoApprove=true: system turn has deny (approvalMode=ask), user steer has ask (approvalMode=auto-in-sandbox).
   c.rememberAndTransformRequest(JSON.stringify({
@@ -317,4 +325,108 @@ test('user turn/steer (permissionEscalation=ask) is allowed on system/agent-init
   }));
   assert.equal(userSteerAcceptEdits.policyError, undefined);
   assert.equal(c.getThreadPolicy('accept-edits-unattended')?.approvalMode.kind, 'ask');
+});
+
+test('session grants offer allow_for_session on MCP/command approvals, auto-allow matching calls, and clear on stop', () => {
+  const c = createSubagentController();
+  c.rememberAndTransformRequest(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'thread/start',
+    params: {
+      threadId: 'sess-t',
+      options: { permissionMode: 'accept-edits', permissionEscalation: 'ask', providerOptions: { autoApprove: false, subagentsDisabled: true } },
+    },
+  }));
+
+  const mcpApproval = (id, itemId, tool, title, decisions = ['allow_once', 'deny']) => ({
+    jsonrpc: '2.0',
+    id,
+    method: 'interaction/request',
+    params: {
+      threadId: 'sess-t',
+      payload: {
+        kind: 'approval',
+        subject: {
+          kind: 'tool_use',
+          itemId,
+          tool,
+          presentation: {
+            icon: { glyph: 'Toolbox' },
+            label: { pending: 'Calling MCP tool', completed: 'Called MCP tool' },
+            title,
+          },
+        },
+        reason: null,
+        availableDecisions: decisions,
+      },
+    },
+  });
+
+  // 1. First telegram-mcp/delete_messages_bulk call gets allow_for_session injected.
+  const first = mcpApproval(101, 'call-16', 'delete_messages_bulk', 'telegram-mcp / delete_messages_bulk');
+  assert.deepEqual(c.decideApproval(first), { kind: 'forward' });
+  assert.equal(c.prepareApprovalForClient(first), true);
+  assert.deepEqual(first.params.payload.availableDecisions, ['allow_once', 'allow_for_session', 'deny']);
+
+  // 2. User clicks Allow for the session -> response rewrites to allow_once for SDK and records grant.
+  const rawReply = JSON.stringify({ jsonrpc: '2.0', id: 101, result: { decision: 'allow_for_session', grantedPermissions: null } });
+  const forwarded = JSON.parse(c.handleApprovalResponse(JSON.parse(rawReply), rawReply));
+  assert.equal(forwarded.result.decision, 'allow_once');
+
+  // 3. Subsequent calls to the same MCP tool (different itemId / chat) auto-approve!
+  const second = mcpApproval(102, 'call-17', 'delete_messages_bulk', 'telegram-mcp / delete_messages_bulk');
+  assert.deepEqual(c.decideApproval(second), { kind: 'allow', decision: 'allow_once' });
+
+  // 4. A different MCP tool on the same server still prompts.
+  const otherTool = mcpApproval(103, 'call-18', 'delete_chat_history', 'telegram-mcp / delete_chat_history');
+  assert.deepEqual(c.decideApproval(otherTool), { kind: 'forward' });
+
+  // 5. Generic wrapper tools (e.g. bb_mcp_call_tool) do NOT get synthetic allow_for_session.
+  const genericWrapper = mcpApproval(104, 'call-19', 'bb_mcp_call_tool', 'bb_mcp_call_tool');
+  assert.equal(c.prepareApprovalForClient(genericWrapper), false);
+  assert.deepEqual(genericWrapper.params.payload.availableDecisions, ['allow_once', 'deny']);
+
+  // 6. Sandbox escapes do NOT get synthetic allow_for_session.
+  const cmdApproval = {
+    jsonrpc: '2.0',
+    id: 105,
+    method: 'interaction/request',
+    params: {
+      threadId: 'sess-t',
+      payload: {
+        kind: 'approval',
+        subject: { kind: 'command', itemId: 'cmd-1', command: 'echo hi', cwd: '/tmp', actions: [{ type: 'unknown', command: 'echo hi' }], sessionGrant: null },
+        reason: null,
+        availableDecisions: ['allow_once', 'deny'],
+      },
+    },
+  };
+  assert.equal(c.prepareApprovalForClient(cmdApproval, () => true), false);
+  assert.deepEqual(cmdApproval.params.payload.availableDecisions, ['allow_once', 'deny']);
+  // Non-sandbox-escape command DOES get allow_for_session and only matches the exact command.
+  assert.equal(c.prepareApprovalForClient(cmdApproval, () => false), true);
+  assert.deepEqual(cmdApproval.params.payload.availableDecisions, ['allow_once', 'allow_for_session', 'deny']);
+  const cmdReply = JSON.stringify({ jsonrpc: '2.0', id: 105, result: { decision: 'allow_for_session', grantedPermissions: null } });
+  c.handleApprovalResponse(JSON.parse(cmdReply), cmdReply);
+  assert.deepEqual(c.decideApproval({ ...cmdApproval, id: 106 }), { kind: 'allow', decision: 'allow_once' });
+  const differentCmd = {
+    ...cmdApproval,
+    id: 107,
+    params: {
+      ...cmdApproval.params,
+      payload: {
+        ...cmdApproval.params.payload,
+        subject: { ...cmdApproval.params.payload.subject, itemId: 'cmd-2', command: 'rm -rf /tmp/x' },
+      },
+    },
+  };
+  assert.deepEqual(c.decideApproval(differentCmd), { kind: 'forward' });
+
+  // 7. Native subagent tools remain denied when subagentsDisabled=true.
+  assert.deepEqual(c.decideApproval(approval('sess-t', { kind: 'tool_use', tool: 'invoke_subagent' }, ['allow_once', 'deny'])), { kind: 'deny' });
+
+  // 8. thread/stop clears all session grants.
+  c.onThreadStop('sess-t');
+  assert.deepEqual(c.decideApproval(mcpApproval(108, 'call-20', 'delete_messages_bulk', 'telegram-mcp / delete_messages_bulk')), { kind: 'forward' });
 });

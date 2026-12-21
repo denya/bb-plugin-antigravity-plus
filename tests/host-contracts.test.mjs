@@ -1363,15 +1363,19 @@ for (const variant of [
       params: { threadId, providerThreadId: sessionId, cwd: variant.r1Cwd, clientRequestId: 'creq_23456789ca', input: [{ type: 'text', text: 'escalated' }], options: variant.r1Options },
     }));
 
-    // While R1 is pending, active approvals and turn/steer MUST enforce accepted P0, not R1.
+    // While R1 is pending, active approvals MUST enforce accepted P0, not R1.
+    // A policy-changing turn/steer is forwarded (never rejected) and stays inactive until input.accepted.
     assert.deepEqual(await measurePolicy(threadId), variant.baseSig, tag + ': active approvals must ignore pending R1');
     const steerFlippedId = reqId();
-    const emittedBeforeFlippedSteer = emitted.length;
+    const sdkBeforeFlippedSteer = sdkReceived.length;
     bridge.handleLine(JSON.stringify({
       jsonrpc: '2.0', id: steerFlippedId, method: 'turn/steer',
       params: { threadId, providerThreadId: sessionId, expectedTurnId: 'turn-1', clientRequestId: 'creq_23456789cb', input: [{ type: 'text', text: 'flip' }], options: variant.r1Options },
     }));
-    assert.ok(emitted.slice(emittedBeforeFlippedSteer).some(m => m.id === steerFlippedId && m.error), tag + ': steer matching pending R1 must fail against accepted P0');
+    assert.equal(sdkReceived.length, sdkBeforeFlippedSteer + 1, tag + ': policy-changing turn/steer must forward to SDK');
+    assert.deepEqual(await measurePolicy(threadId), variant.baseSig, tag + ': active approvals must ignore queued steer before input.accepted');
+    // If the SDK rejects the steer, it is discarded cleanly without touching accepted P0.
+    settle(steerFlippedId, false, sessionId);
     const steerSameId = reqId();
     const sdkBeforeSameSteer = sdkReceived.length;
     bridge.handleLine(JSON.stringify({
@@ -1454,7 +1458,8 @@ for (const r1Ok of [false, true]) {
     'relaxing overlap (r1Ok=' + r1Ok + '): wire-downgraded Full R2 must auto-approve on host without stalling on user prompts',
   );
   if (r1Ok) {
-    // Matching Full-access turn/steer must succeed against the wire-downgraded Full+enabled policy, while flipping subagentsDisabled=true must fail.
+    // Matching Full-access turn/steer must succeed against the wire-downgraded Full+enabled policy;
+    // flipping subagentsDisabled=true is also forwarded (downgraded on wire) and activates on input.accepted.
     const matchSteerId = reqId();
     const sdkBeforeSteer = sdkReceived.length;
     bridge.handleLine(JSON.stringify({
@@ -1467,12 +1472,15 @@ for (const r1Ok of [false, true]) {
     assert.equal(sdkReceived.length, sdkBeforeSteer + 1, 'matching Full turn/steer must forward on wire-downgraded Full+enabled turn');
     assert.equal(sdkReceived[sdkBeforeSteer]?.params?.options?.permissionMode, 'accept-edits', 'turn/steer on wire-downgraded Full turn must stay downgraded on wire');
     const flipSteerId = reqId();
-    const emittedBeforeFlip = emitted.length;
+    const sdkBeforeFlip = sdkReceived.length;
     bridge.handleLine(JSON.stringify({
       jsonrpc: '2.0', id: flipSteerId, method: 'turn/steer',
       params: { threadId, providerThreadId: sessionId, expectedTurnId: 'turn-1', clientRequestId: 'creq_23456789c3', input: [{ type: 'text', text: 'steer-flip' }], options: fullDisabled },
     }));
-    assert.ok(emitted.slice(emittedBeforeFlip).some(m => m.id === flipSteerId && m.error), 'turn/steer flipping subagentsDisabled=true must still be rejected');
+    assert.equal(sdkReceived.length, sdkBeforeFlip + 1, 'policy-changing turn/steer must forward instead of failing');
+    assert.equal(sdkReceived[sdkBeforeFlip]?.params?.options?.permissionMode, 'accept-edits', 'restricted-full turn/steer must stay downgraded on wire');
+    // Reject the steer so accepted auto-all remains active for partial R3 below.
+    settle(flipSteerId, false, sessionId);
 
     // Subsequent partial R3 omitting permissionMode must preserve host auto-all because SDK is still in downgraded workspace review.
     const r3Id = reqId();
@@ -1709,10 +1717,11 @@ test('real bridge isolates active-turn approvals, turn/steer, and subsequent par
     ]);
     assert.ok(competingReply.error, `real SDK must reject competing turn/start: ${JSON.stringify(competingReply)}`);
     assert.match(competingReply.error.message, /already active/i);
-    assert.ok(flippedSteerReply.error, `flipped turn/steer must be rejected against accepted policy: ${JSON.stringify(flippedSteerReply)}`);
+    assert.ok(flippedSteerReply.result, `policy-changing turn/steer must be accepted and queued: ${JSON.stringify(flippedSteerReply)}`);
     assert.ok(validSteerReply.result, `valid turn/steer matching accepted policy must succeed: ${JSON.stringify(validSteerReply)}`);
 
-    // Resolve the active turn's prompt and the steered prompt so the turn completes cleanly.
+    // Resolve the active turn's prompt; flippedSteer (escalated autoApprove=true) auto-approves its own prompt,
+    // then validSteer (askDisabledOptions) prompts the user again and restores accepted ask+disabled policy.
     reply(pendingPrompt.id, { decision: 'allow_once', grantedPermissions: null });
     const steeredPrompt = await waitFor(m => messages.indexOf(m) > messages.indexOf(pendingPrompt) && m.method === 'interaction/request');
     reply(steeredPrompt.id, { decision: 'allow_once', grantedPermissions: null });
@@ -2044,4 +2053,134 @@ origWrite('OK\\n');
   });
   assert.equal(result.status, 0, result.stderr || result.stdout);
   assert.match(result.stdout, /OK/);
+});
+
+test('real bridge accepts policy-changing turn/steer (ask -> full) and activates new policy on input.accepted', posix, async t => {
+  const { root, env } = setupFakeAgy(t, fakeAcp);
+  await withHost(env, async ({ call, waitFor, messages }) => {
+    const base = sessionParams(root, 'real-steer-policy-upgrade');
+    const askDisabledOptions = {
+      ...base.options,
+      permissionMode: 'accept-edits',
+      permissionEscalation: 'ask',
+      providerOptions: {
+        ...base.options.providerOptions,
+        autoApprove: false,
+        promptOnSandboxEscape: true,
+        subagentsDisabled: true,
+      },
+    };
+    const fullDisabledOptions = {
+      ...base.options,
+      permissionMode: 'full',
+      permissionScope: 'full',
+      approvalReviewer: null,
+      permissionEscalation: null,
+      providerOptions: {
+        ...base.options.providerOptions,
+        autoApprove: false,
+        promptOnSandboxEscape: true,
+        subagentsDisabled: true,
+      },
+    };
+    const started = await call('thread/start', { ...base, options: askDisabledOptions });
+    const providerThreadId = started.result?.providerThreadId;
+    assert.ok(providerThreadId, JSON.stringify(started));
+
+    const beforeTurn = messages.length;
+    const activeTurn = await call('turn/start', {
+      ...base,
+      providerThreadId,
+      clientRequestId: 'creq_23456789fa',
+      input: [{ type: 'text', text: 'first prompt' }],
+      options: askDisabledOptions,
+    });
+    assert.ok(activeTurn.result, JSON.stringify(activeTurn));
+    const pendingPrompt = await waitFor(m => messages.indexOf(m) >= beforeTurn && m.method === 'interaction/request');
+
+    const steerReply = await call('turn/steer', {
+      ...base,
+      providerThreadId,
+      expectedTurnId: 'turn-1',
+      clientRequestId: 'creq_23456789fb',
+      input: [{ type: 'text', text: 'steered full access' }],
+      options: fullDisabledOptions,
+    });
+    assert.ok(steerReply.result, `policy-changing turn/steer must succeed: ${JSON.stringify(steerReply)}`);
+
+    const afterPending = messages.indexOf(pendingPrompt);
+    await waitFor(m => messages.indexOf(m) > afterPending && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+    const extraPrompts = messages.slice(afterPending + 1).filter(m => m.method === 'interaction/request');
+    assert.deepEqual(extraPrompts, [], 'steered Full-access prompt must auto-approve without prompting user');
+  });
+});
+
+test('real bridge exposes allow_for_session on approval cards, auto-approves repeated matching calls, and clears on stop', posix, async t => {
+  const { root, env } = setupFakeAgy(t, fakeAcp);
+  await withHost(env, async ({ call, waitFor, reply, messages }) => {
+    const base = sessionParams(root, 'real-session-allow');
+    const askOptions = {
+      ...base.options,
+      permissionMode: 'accept-edits',
+      permissionEscalation: 'ask',
+      providerOptions: {
+        ...base.options.providerOptions,
+        autoApprove: false,
+        subagentsDisabled: true,
+      },
+    };
+    const started = await call('thread/start', { ...base, options: askOptions });
+    const providerThreadId = started.result?.providerThreadId;
+    assert.ok(providerThreadId, JSON.stringify(started));
+
+    const before1 = messages.length;
+    const t1 = await call('turn/start', {
+      ...base,
+      providerThreadId,
+      clientRequestId: 'creq_23456789fc',
+      input: [{ type: 'text', text: 'first call' }],
+      options: askOptions,
+    });
+    assert.ok(t1.result, JSON.stringify(t1));
+    const prompt1 = await waitFor(m => messages.indexOf(m) >= before1 && m.method === 'interaction/request');
+    assert.ok(
+      prompt1.params?.payload?.availableDecisions?.includes('allow_for_session'),
+      `expected allow_for_session in availableDecisions: ${JSON.stringify(prompt1.params?.payload)}`,
+    );
+
+    reply(prompt1.id, { decision: 'allow_for_session', grantedPermissions: null });
+    await waitFor(m => messages.indexOf(m) > messages.indexOf(prompt1) && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+
+    const before2 = messages.length;
+    const t2 = await call('turn/start', {
+      ...base,
+      providerThreadId,
+      clientRequestId: 'creq_23456789fd',
+      input: [{ type: 'text', text: 'second call' }],
+      options: askOptions,
+    });
+    assert.ok(t2.result, JSON.stringify(t2));
+    await waitFor(m => messages.indexOf(m) >= before2 && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+    const prompts2 = messages.slice(before2).filter(m => m.method === 'interaction/request');
+    assert.deepEqual(prompts2, [], 'second matching call must auto-approve via session grant');
+
+    const stopped = await call('thread/stop', { threadId: base.threadId, providerThreadId, intent: 'release', activeTurnId: null });
+    assert.ok(stopped.result, JSON.stringify(stopped));
+    const resumed = await call('thread/resume', { ...base, providerThreadId, options: askOptions });
+    assert.ok(resumed.result, JSON.stringify(resumed));
+
+    const before3 = messages.length;
+    const t3 = await call('turn/start', {
+      ...base,
+      providerThreadId,
+      clientRequestId: 'creq_23456789fe',
+      input: [{ type: 'text', text: 'third call after stop' }],
+      options: askOptions,
+    });
+    assert.ok(t3.result, JSON.stringify(t3));
+    const prompt3 = await waitFor(m => messages.indexOf(m) >= before3 && m.method === 'interaction/request');
+    assert.ok(prompt3.params?.payload?.availableDecisions?.includes('allow_for_session'));
+    reply(prompt3.id, { decision: 'allow_once', grantedPermissions: null });
+    await waitFor(m => messages.indexOf(m) > messages.indexOf(prompt3) && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+  });
 });
