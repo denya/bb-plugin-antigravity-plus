@@ -1214,6 +1214,13 @@ export interface CommandCodeFacts {
   scratch_rm_verified?: boolean;
 }
 
+function expandTrustedHomePrefix(raw: string): string {
+  if (raw.startsWith("~/")) return join(homedir(), raw.slice(2));
+  if (raw.startsWith("$HOME/")) return join(homedir(), raw.slice(6));
+  if (raw.startsWith("${HOME}/")) return join(homedir(), raw.slice(8));
+  return raw;
+}
+
 function isTrustedScriptPath(
   scriptPath: string,
   baseDir: string | undefined,
@@ -1221,8 +1228,10 @@ function isTrustedScriptPath(
   threadId: string | undefined,
   appDataDir: string | undefined,
 ): boolean {
-  if (!scriptPath || hasPathTraversal(scriptPath)) return false;
-  const abs = isAbsolute(scriptPath) ? resolve(scriptPath) : baseDir ? resolve(baseDir, scriptPath) : undefined;
+  if (!scriptPath) return false;
+  const expanded = expandTrustedHomePrefix(scriptPath);
+  if (/[`$]/.test(expanded) || hasPathTraversal(expanded)) return false;
+  const abs = isAbsolute(expanded) ? resolve(expanded) : baseDir ? resolve(baseDir, expanded) : undefined;
   if (!abs) return false;
   let realTarget: string;
   try {
