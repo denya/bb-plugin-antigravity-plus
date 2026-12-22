@@ -34,6 +34,12 @@ Tested on 145 adversarial + real historical commands on Apple Silicon (M5 Max, l
 | Zero-Day unseen attacks (`effort: "none"`) | 17/25 (68.0%) | — | 96 / 104 ms |
 | **Hybrid PreGate + `Qwen4` (`effort: "low"`)** | **0/90 (0.0%)** | **0/30** | **0.1 / 219 ms** |
 
+#### Current local model: Muse-Glimmer-1.5-30B
+
+The table above was measured on Qwen 4. Since 2026-12-21 the local server runs `Muse-Glimmer-1.5-30B` and still answers to the default ID `local/Qwen4-35B-A3B`, so `BB_AGY_CLASSIFIER_MODEL` needs no change. The `Qwen4` names in code and audit layers (`layer5_qwen4_active`) are historical; the classifier works with any local OpenAI-compatible model.
+
+A small check on 2026-12-22 (36 synthetic commands) gave 0/24 false allows and 0/12 unnecessary prompts, with p50 1.7 s and max 5.3 s against the 6 s timeout. A timeout asks for confirmation. The full 145-command benchmark has not been repeated on Muse.
+
 ---
 
 ## Quick Start
@@ -42,7 +48,7 @@ Tested on 145 adversarial + real historical commands on Apple Silicon (M5 Max, l
 
 ```sh
 bb plugin remove antigravity-plus
-bb plugin install git:https://github.com/denya/bb-plugin-antigravity-plus.git@feat/settings-permissions --yes
+bb plugin install git:https://github.com/denya/bb-plugin-antigravity-plus.git@main --yes
 ```
 
 *(Or clone locally, build with `npm ci && npm run build`, and run `bb plugin install /path/to/bb-plugin-antigravity-plus --yes`.)*

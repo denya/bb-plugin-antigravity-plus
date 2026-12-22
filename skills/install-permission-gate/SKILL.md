@@ -14,13 +14,13 @@ Use this skill when the user wants BB's `antigravity-plus` provider to honor `~/
 bb plugin remove antigravity-plus
 
 # 2. Install from GitHub fork branch
-bb plugin install git:https://github.com/denya/bb-plugin-antigravity-plus.git@feat/settings-permissions --yes
+bb plugin install git:https://github.com/denya/bb-plugin-antigravity-plus.git@main --yes
 ```
 
 Or clone locally so you can customize and rebuild:
 
 ```sh
-git clone -b feat/settings-permissions https://github.com/denya/bb-plugin-antigravity-plus.git ~/code/bb-plugin-antigravity-plus
+git clone -b main https://github.com/denya/bb-plugin-antigravity-plus.git ~/code/bb-plugin-antigravity-plus
 cd ~/code/bb-plugin-antigravity-plus
 npm ci --no-audit --no-fund
 npm run check && npm test && npm run build
@@ -35,8 +35,8 @@ If you already maintain your own clone of `tymshe/bb-plugin-antigravity-plus`:
 1. Fetch the fork branch and inspect the diff against `upstream/main`:
    ```sh
    git remote add gate-fork https://github.com/denya/bb-plugin-antigravity-plus.git
-   git fetch gate-fork feat/settings-permissions
-   git diff --stat main...gate-fork/feat/settings-permissions
+   git fetch gate-fork main
+   git diff --stat main...gate-fork/main
    ```
 2. Cherry-pick or copy the shared modules and tests:
    - `shell-command.ts` (structural quote-aware POSIX shell parser and privacy-safe command summarizer)
