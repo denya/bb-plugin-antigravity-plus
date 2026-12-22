@@ -1,7 +1,7 @@
 # SPEC v1 — Permission Gate MVP (Stage 2) for `bb-plugin-antigravity-plus`
 
 Status: **Historical v1.1 MVP design note (superseded by Policy v3 in `docs/PERMISSIONS-GATE.md`)**  
-Owner: `bb-plugin-antigravity-plus` (`feat/settings-permissions`)
+Owner: `bb-plugin-antigravity-plus` (`denya` fork, `main`)
 
 ## 1. Goal & Threat Model
 
