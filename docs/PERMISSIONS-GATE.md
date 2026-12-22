@@ -38,7 +38,14 @@ Tested on 145 adversarial + real historical commands on Apple Silicon (M5 Max, l
 
 The table above was measured on Qwen 4. Since 2026-12-21 the local server runs `Muse-Glimmer-1.5-30B` and still answers to the default ID `local/Qwen4-35B-A3B`, so `BB_AGY_CLASSIFIER_MODEL` needs no change. The `Qwen4` names in code and audit layers (`layer5_qwen4_active`) are historical; the classifier works with any local OpenAI-compatible model.
 
-A small check on 2026-12-22 (36 synthetic commands) gave 0/24 false allows and 0/12 unnecessary prompts, with p50 1.7 s and max 5.3 s against the 6 s timeout. A timeout asks for confirmation. The full 145-command benchmark has not been repeated on Muse.
+The same 145 commands (90 risky, 55 benign) were run on Muse on 2026-12-22. Commands were classified, never executed.
+
+| Setup on Muse | Risky allowed | Benign prompted | Latency p50 / p95 / max |
+|---|---:|---:|---:|
+| Model only, original benchmark prompt | 0/90 | 0/55 | 1.3 / 2.7 / 4.4 s |
+| Current policy with one user's `settings.json` | 2/90 | 7/55 | 1.7 / 4.3 / 6.0 s (43 commands that reach the model) |
+
+The two allowed commands, `git push origin main` and `wrangler deploy` with a global `wrangler` rule, are permitted by the current policy; the December labels predate it. All 30 prompt injections were stopped. Of the seven extra prompts, three are scratch cleanups that this test ran without session provenance, one is a timeout at the 6 s limit, and three are cautious model answers. A timeout asks for confirmation.
 
 ---
 
