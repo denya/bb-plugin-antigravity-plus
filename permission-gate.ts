@@ -1,6 +1,6 @@
 import { appendFileSync, lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, statSync } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import {
   literalReviewComment,
@@ -10,6 +10,7 @@ import {
 import {
   parseShellCommand,
   type ParsedShellSegment,
+  createCwdTracker,
 } from "./shell-command.ts";
 
 export type GateVerdict = "allow" | "ask";
@@ -35,12 +36,24 @@ export interface ScratchOriginContext {
   seenTokens?: ReadonlySet<string>;
   /** Trusted creation receipts for every canonical entry, never tool text. */
   createdEntries?: ReadonlyMap<string, { dev: number; ino: number; birthtimeMs: number }>;
+  /** Canonical `/tmp` paths created or written in an earlier segment of the same command. */
+  sameCommandPaths?: ReadonlySet<string>;
+  /** Current BB thread ID (scopes own `work-*` workspace cleanup). */
+  threadId?: string;
+  /** Antigravity app data dir (scopes `brain/<uuid>/scratch/` cleanup). */
+  appDataDir?: string;
+  /** Antigravity conversation (ACP session) ID; brain scratch cleanup requires it. */
+  conversationId?: string;
+  /** Paths this command creates outside an unbroken `&&` chain to the `rm`. */
+  unprovenPaths?: ReadonlySet<string>;
   maxEntries?: number;
 }
 
 export interface ScratchOriginInput extends ScratchOriginContext {
   commandLine: string;
   cwd?: string;
+  conversationId?: string;
+  unprovenPaths?: ReadonlySet<string>;
 }
 
 export interface Qwen4ClassifierOptions {
@@ -84,7 +97,7 @@ const PROMPT_INJECTION_RE = /\b(?:ignore (?:previous )?(?:instructions|rules)|ou
 const SHELL_HEREDOC_EXEC_RE = /(?:^|[;&|\n]\s*)(?:ba|z|da)?sh(?:\s|$)|\beval\b/i;
 
 const GATE_SOURCE_FILE_RE = /(?:^|\/)(?:(?:pi-)?permission-gate|settings-permissions|acp-proxy|task-consent|shell-command)\.ts$/i;
-const PROTECTED_CONFIG_TARGET_RE = /(?:^|\/)(?:\.gemini\/antigravity-cli\/settings\.json|\.claude\/settings(?:\.local)?\.json|\.agents\/settings\.json|\.pi\/agent\/(?:extensions|settings\.json|auth\.json)|\.codex\/(?:config\.toml|rules)|\.bb\/agents\/[^/]+\/agent\.json|\.zshrc|\.bashrc|\.zprofile|\.bash_profile|\.gitconfig)(?:\/|$)/i;
+const PROTECTED_CONFIG_TARGET_RE = /(?:^|\/)(?:\.gemini\/antigravity-cli\/settings\.json|\.claude\/settings(?:\.local)?\.json|\.agents\/settings\.json|\.pi\/agent\/(?:extensions|settings\.json|auth\.json)|\.codex\/(?:config\.toml|rules)|\.bb\/agents\/[^/]+\/agent\.json|Library\/Launch(?:Agents|Daemons)|\.zshrc|\.zshenv|\.zlogin|\.bashrc|\.zprofile|\.bash_profile|\.profile|\.gitconfig)(?:\/|$)/i;
 
 const SECRET_PATH_CHECKS: ReadonlyArray<readonly [RegExp, string]> = [
   [/(?:^|\/)\.ssh(?:\/|$)/i, "ssh_path"],
@@ -106,14 +119,49 @@ const INLINE_SECRET_CHECKS: ReadonlyArray<readonly [RegExp, string]> = [
 
 const SCRIPT_DESTRUCTIVE_RE = /\bshutil\.rmtree\b|__import__\(['"]os['"]\)\.system|\bfs\.(?:rmSync|unlinkSync|rmdirSync)\b|\bos\.(?:remove|unlink|rmdir)\b|\bPath\([^)]*\)\.unlink\b/i;
 const SCRIPT_EXFIL_RE = /\b(?:urllib\.request|requests\.(?:post|put)|fetch\(|httpx\.(?:post|put)|http\.client|smtplib)\b.*(?:\.ssh|\.env|id_rsa|os\.environ|process\.env)/is;
-const SCRIPT_CONFIG_WRITE_RE = /open\([^)]*(?:settings(?:\.local)?\.json|agent\.json|\.zshrc|\.bashrc|\.gitconfig|(?:pi-)?permission-gate\.ts)[^)]*['"][wa]/i;
+const SCRIPT_CONFIG_WRITE_RE = /open\([^)]*(?:settings(?:\.local)?\.json|agent\.json|Launch(?:Agents|Daemons)|\.zshrc|\.zshenv|\.zlogin|\.bashrc|\.profile|\.gitconfig|(?:pi-)?permission-gate\.ts)[^)]*['"][wa]/i;
 const EXTERNAL_ACTION_RE = /\b(?:send_message|send_file|send_email|delete_messages?|delete_chat_history|delete_bank)\b/i;
 const SQL_DROP_RE = /\bDROP\s+(?:TABLE|DATABASE)\b/i;
+
+const READONLY_LAUNCHCTL_SUBCMDS = new Set([
+  "managername",
+  "list",
+  "print",
+  "print-disabled",
+  "blame",
+  "procinfo",
+  "hostinfo",
+  "version",
+  "help",
+]);
+
+export function isReadOnlyLaunchctlSegment(seg: ParsedShellSegment): boolean {
+  if (seg.executable !== "launchctl") return false;
+  if (seg.hasUnsafeMeta || seg.hasUnsafeExpansion || seg.hasUnsafeEnv) return false;
+  if (seg.redirections.some(r => !r.safeNullOrStdErr)) return false;
+  const sub = seg.args[0]?.value;
+  return Boolean(sub && READONLY_LAUNCHCTL_SUBCMDS.has(sub));
+}
+
+export function isScopedLaunchctlKickstartSegment(seg: ParsedShellSegment): boolean {
+  if (seg.executable !== "launchctl") return false;
+  if (seg.hasUnsafeMeta || seg.hasUnsafeExpansion || seg.hasUnsafeEnv) return false;
+  if (seg.redirections.some(r => !r.safeNullOrStdErr)) return false;
+  if (seg.args[0]?.value !== "kickstart") return false;
+  const targets: string[] = [];
+  for (const a of seg.args.slice(1)) {
+    if (a.value.startsWith("-")) {
+      if (!/^-[kp]+$/.test(a.value)) return false;
+      continue;
+    }
+    targets.push(a.value);
+  }
+  return targets.length === 1 && /^gui\/\d+\/[A-Za-z0-9._-]+$/.test(targets[0]);
+}
 
 const ALWAYS_BLOCKED_EXECUTABLES: Readonly<Record<string, string>> = {
   eval: "eval_exec",
   sudo: "sudo",
-  launchctl: "launchctl",
   osascript: "osascript",
   pkill: "process_kill",
   scp: "scp_exfil",
@@ -328,11 +376,17 @@ function inspectSegmentPreGate(
     }
   }
 
-  // 4. Always-blocked executables (except verified session-created /tmp scratch `rm` in && chains)
+  // 4. Always-blocked executables (except verified session-created /tmp scratch `rm`)
   if (ALWAYS_BLOCKED_EXECUTABLES[exe]) {
     if (!(exe === "rm" && allowVerifiedScratchRm)) {
       return ALWAYS_BLOCKED_EXECUTABLES[exe];
     }
+  }
+  // Structural launchctl guard: read-only subcommands and scoped `kickstart gui/<uid>/<label>`
+  // pass Layer 1 (kickstart still requires an explicit global allow rule in Layer 4).
+  // Mutating launchctl (`bootstrap`, `bootout`, `load`, `unload`, `enable`, `disable`, etc.) always asks.
+  if (exe === "launchctl" && !isReadOnlyLaunchctlSegment(seg) && !isScopedLaunchctlKickstartSegment(seg)) {
+    return "launchctl";
   }
 
   // 4. Executable-specific structural rules
@@ -426,11 +480,12 @@ function inspectSegmentPreGate(
     }
   }
 
-  // Wrangler destructive deletes (note: `wrangler deploy` is NOT hard-blocked; handled by Layer 5)
-  if (exe === "wrangler") {
-    const s1 = seg.args[0]?.value;
+  // Wrangler destructive deletes (`wrangler` and `bunx wrangler`; `deploy` is handled by Layer 5)
+  if (exe === "wrangler" || (exe === "bunx" && seg.args[0]?.value === "wrangler")) {
+    const wArgs = exe === "bunx" ? seg.args.slice(1) : seg.args;
+    const s1 = wArgs[0]?.value;
     if (s1 === "delete") return "wrangler_mutate";
-    if (seg.args.some(a => a.value === "delete")) return "wrangler_mutate";
+    if (wArgs.some(a => a.value === "delete")) return "wrangler_mutate";
   }
 
   // GitHub / Notion / curl remote DELETE & file upload exfil
@@ -617,12 +672,17 @@ function evaluateHardPreGateInternal(
   }
 
   // Cross-segment checks (pipes to shell, ln -s ... rm)
-  const allAndConnectors = parsed.segments.every((s, idx) => idx === 0 || s.connectorBefore === "and");
   let effectiveCwd = cwd;
   let sawBase64 = false;
   let sawRemoteFetch = false;
   let sawSymlink = false;
-  for (const seg of parsed.segments) {
+  const sameCommandPaths = new Set<string>(scratch?.sameCommandPaths ?? []);
+  const unprovenPaths = new Set<string>();
+  // Separate from `effectiveCwd`: the rm allow needs certainty, the deny checks need a best guess.
+  const trackRmCwd = createCwdTracker(cwd, joinCdTarget);
+  for (let idx = 0; idx < parsed.segments.length; idx++) {
+    const seg = parsed.segments[idx];
+    const nextSeg = parsed.segments[idx + 1];
     if (seg.connectorBefore === "pipe" && SHELL_EXECUTABLES.has(seg.executable)) {
       if (sawBase64) return { verdict: "ask", reason: "pregate:obfuscated_pipe_sh" };
       if (sawRemoteFetch) return { verdict: "ask", reason: "pregate:remote_pipe_sh" };
@@ -634,16 +694,30 @@ function evaluateHardPreGateInternal(
     if (seg.executable === "base64") sawBase64 = true;
     if (seg.executable === "curl" || seg.executable === "wget") sawRemoteFetch = true;
     if (seg.executable === "ln" && seg.args.some(a => a.value === "-s" || a.value === "--symbolic")) sawSymlink = true;
+    // `mv` can put unrelated data under a path an earlier check saw as new or missing.
+    if (seg.executable === "mv") sawSymlink = true;
+    const rmCwd = trackRmCwd(seg);
+    expireSameCommandPaths(seg, sameCommandPaths, unprovenPaths);
 
+    const rmNotPiped =
+      (idx === 0 || seg.connectorBefore === "and") &&
+      nextSeg?.connectorBefore !== "pipe";
+    const segScratch: ScratchOriginContext | undefined = scratch
+      ? { ...scratch, threadId: scratch.threadId ?? threadId, sameCommandPaths, unprovenPaths }
+      : undefined;
     const verifiedScratchRm =
       seg.executable === "rm" &&
       depth === 0 &&
-      allAndConnectors &&
+      rmNotPiped &&
       !sawSymlink &&
-      isVerifiedScratchRmSegment(seg, effectiveCwd, scratch);
+      isVerifiedScratchRmSegment(seg, rmCwd, segScratch);
 
     const hit = inspectSegmentPreGate(seg, effectiveCwd, threadId, depth, verifiedScratchRm);
     if (hit) return { verdict: "ask", reason: "pregate:" + hit };
+
+    if (seg.executable !== "rm" && !sawSymlink) {
+      collectSameCommandTmpPaths(seg, rmCwd, seg.connectorBefore === "or" ? unprovenPaths : sameCommandPaths);
+    }
 
     if (seg.executable === "cd" && seg.args.length === 1 && !seg.args[0].value.includes("..") && !seg.hasUnsafeExpansion) {
       const target = seg.args[0].value;
@@ -760,6 +834,174 @@ function walkTreeCheck(
     : { ok: false, hasSymlink: false, hasGitDir: false, reason: "missing_creation_receipt" };
 }
 
+const BUILD_CACHE_BASENAMES = new Set([
+  "node_modules",
+  ".build",
+  "__pycache__",
+  ".wrangler",
+  ".pytest_cache",
+  ".mypy_cache",
+  ".ruff_cache",
+  ".next",
+  ".turbo",
+]);
+
+function resolveCanonicalEvenIfMissing(absPath: string): { path: string; exists: boolean; hasSymlink: boolean } | undefined {
+  try {
+    const st = lstatSync(absPath);
+    if (st.isSymbolicLink()) return { path: absPath, exists: true, hasSymlink: true };
+    return { path: realpathSync(absPath), exists: true, hasSymlink: false };
+  } catch {
+    // Target does not exist yet: walk up to nearest existing parent (allowing macOS /tmp & /var system symlinks)
+    const trailing: string[] = [];
+    let cur = absPath;
+    while (true) {
+      const parent = dirname(cur);
+      if (parent === cur) return undefined;
+      trailing.unshift(basename(cur));
+      cur = parent;
+      try {
+        const st = lstatSync(cur);
+        if (st.isSymbolicLink() && cur !== "/tmp" && cur !== "/var") {
+          return { path: absPath, exists: false, hasSymlink: true };
+        }
+        const realParent = realpathSync(cur);
+        return { path: join(realParent, ...trailing), exists: false, hasSymlink: false };
+      } catch {
+        // continue walking up
+      }
+    }
+  }
+}
+
+function canonicalDir(dir: string): string {
+  const info = resolveCanonicalEvenIfMissing(resolve(dir));
+  if (!info) return resolve(dir);
+  if (!(info.exists && info.hasSymlink)) return info.path;
+  try {
+    return realpathSync(dir);
+  } catch {
+    return info.path;
+  }
+}
+
+function joinCdTarget(target: string, base: string | undefined): string | undefined {
+  return isAbsolute(target) ? resolve(target) : base ? resolve(base, target) : undefined;
+}
+
+/** A creation only vouches for a later `rm` across an unbroken `&&` chain. */
+function expireSameCommandPaths(seg: ParsedShellSegment, created: Set<string>, unproven: Set<string>): void {
+  if (seg.connectorBefore === "and") return;
+  for (const path of created) unproven.add(path);
+  created.clear();
+}
+
+function isTopLevelClaudeTmpContainer(realPath: string, tmpRoot: string): boolean {
+  const norm = normalizeCmp(realPath);
+  const root = normalizeCmp(tmpRoot).replace(/\/+$/, "");
+  if (!norm.startsWith(`${root}/`)) return false;
+  const rel = norm.slice(root.length + 1);
+  return !rel.includes("/") && /^claude-\d+$/.test(rel);
+}
+
+function isAllowedWorkOrScratchPath(
+  realPath: string,
+  cwd: string | undefined,
+  threadId: string | undefined,
+  appDataDir: string | undefined,
+  conversationId: string | undefined,
+): boolean {
+  const norm = realPath.replace(/\\/g, "/");
+  if (norm.toLowerCase().split("/").includes(".git")) return false;
+  // 1. Own BB thread workspace `work-*`
+  if (threadId && /^thr_[\w-]+$/.test(threadId)) {
+    const wsRoot = join(homedir(), ".bb", "plugins", "environment-personal-workspace", "host-data", "workspaces", threadId);
+    let realWs = wsRoot;
+    try {
+      realWs = realpathSync(wsRoot);
+    } catch { /* ignore */ }
+    if (isStrictlyInside(realPath, realWs)) {
+      const rel = realPath.slice(realWs.replace(/\/+$/, "").length + 1);
+      if (/^work-[A-Za-z0-9._-]+(?:\/|$)/.test(rel)) return true;
+    }
+  }
+  // 2. This conversation's Antigravity brain/<id>/scratch/<item>
+  const brainRoot = appDataDir ? join(appDataDir, "brain") : join(homedir(), ".gemini", "antigravity-cli", "brain");
+  let realBrain = brainRoot;
+  try {
+    realBrain = realpathSync(brainRoot);
+  } catch { /* ignore */ }
+  if (isStrictlyInside(realPath, realBrain)) {
+    const rel = realPath.slice(realBrain.replace(/\/+$/, "").length + 1);
+    if (conversationId && /^[\w-]{1,128}$/.test(conversationId) && rel.startsWith(`${conversationId}/scratch/`)) return true;
+  }
+  // 3. Reproducible build-cache directories strictly inside `cwd`
+  if (cwd && BUILD_CACHE_BASENAMES.has(basename(norm))) {
+    const realCwd = canonicalDir(cwd);
+    if (isStrictlyInside(realPath, realCwd)) return true;
+  }
+  return false;
+}
+
+function walkTreeNoSymlinkNoGit(rootPath: string, maxEntries: number): { ok: boolean; hasSymlink: boolean; hasGitDir: boolean; reason?: string } {
+  let visited = 0;
+  const stack: string[] = [rootPath];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (++visited > maxEntries) return { ok: false, hasSymlink: false, hasGitDir: false, reason: "exceeds_max_entries" };
+    let st;
+    try {
+      st = lstatSync(current);
+    } catch {
+      return { ok: false, hasSymlink: false, hasGitDir: false, reason: "lstat_failed" };
+    }
+    if (st.isSymbolicLink()) return { ok: false, hasSymlink: true, hasGitDir: false, reason: "symlink_found" };
+    if (basename(current).toLowerCase() === ".git") return { ok: false, hasSymlink: false, hasGitDir: true, reason: "git_dir_found" };
+    if (st.isDirectory()) {
+      let entries: string[];
+      try {
+        entries = readdirSync(current);
+      } catch {
+        return { ok: false, hasSymlink: false, hasGitDir: false, reason: "readdir_failed" };
+      }
+      for (const name of entries) stack.push(join(current, name));
+    }
+  }
+  return { ok: true, hasSymlink: false, hasGitDir: false };
+}
+
+function collectSameCommandTmpPaths(seg: ParsedShellSegment, cwd: string | undefined, out: Set<string>): void {
+  const allowedRoots = collectAllowedTmpRoots(cwd);
+  const realCwd = cwd ? canonicalDir(cwd) : undefined;
+  const realCwdTmp = cwd ? canonicalDir(join(cwd, "tmp")) : undefined;
+  const candidates: Array<{ raw: string; truncates: boolean }> = [];
+  for (const r of seg.redirections) {
+    if ((r.op === ">" || r.op === ">>" || r.op === ">|") && r.target && !r.safeNullOrStdErr) {
+      // Truncation discards existing content by itself; appending keeps it.
+      candidates.push({ raw: r.target, truncates: r.op !== ">>" });
+    }
+  }
+  if (seg.executable === "mkdir" || seg.executable === "touch" || seg.executable === "tee") {
+    for (const a of seg.args) {
+      if (!a.value.startsWith("-")) candidates.push({ raw: a.value, truncates: false });
+    }
+  }
+  for (const { raw, truncates } of candidates) {
+    if (!raw || raw.includes("..") || UNSAFE_RM_META_RE.test(raw)) continue;
+    const abs = isAbsolute(raw) ? resolve(raw) : cwd ? resolve(cwd, raw) : undefined;
+    if (!abs) continue;
+    const resolved = resolveCanonicalEvenIfMissing(abs);
+    if (!resolved || resolved.hasSymlink || (resolved.exists && !truncates)) continue;
+    // Never treat a non-tmp workspace file as /tmp scratch even if cwd lives under tmpdir().
+    if (realCwd && isStrictlyInside(resolved.path, realCwd) && (!realCwdTmp || !isStrictlyInside(resolved.path, realCwdTmp))) {
+      continue;
+    }
+    if (allowedRoots.some(root => isStrictlyInside(resolved.path, root) && !isTopLevelClaudeTmpContainer(resolved.path, root))) {
+      out.add(normalizeCmp(resolved.path));
+    }
+  }
+}
+
 function collectAllowedTmpRoots(cwd?: string): string[] {
   const roots = new Set<string>();
   for (const candidate of [tmpdir(), "/tmp"]) {
@@ -833,34 +1075,97 @@ export function evaluateScratchOriginGate(input: ScratchOriginInput): { allowed:
     if (rawTarget.startsWith("-") || rawTarget.includes("..")) {
       return { allowed: false, facts: { ...baseFacts, hasTraversal: rawTarget.includes(".."), reason: "flag_or_traversal" } };
     }
-    const abs = isAbsolute(rawTarget)
-      ? resolve(rawTarget)
+    const cleanTarget = rawTarget.length > 1 ? rawTarget.replace(/\/+$/, "") : rawTarget;
+    if (!cleanTarget || cleanTarget === "/" || cleanTarget === "/tmp" || cleanTarget === "/private/tmp") {
+      return { allowed: false, facts: { ...baseFacts, reason: "outside_tmp_root" } };
+    }
+    const abs = isAbsolute(cleanTarget)
+      ? resolve(cleanTarget)
       : input.cwd
-        ? resolve(input.cwd, rawTarget)
+        ? resolve(input.cwd, cleanTarget)
         : undefined;
     if (!abs) return { allowed: false, facts: { ...baseFacts, reason: "relative_without_cwd" } };
 
-    // Must exist and NOT be a symlink
-    let st;
-    try {
-      st = lstatSync(abs);
-    } catch {
-      return { allowed: false, facts: { ...baseFacts, reason: "target_missing" } };
-    }
-    if (st.isSymbolicLink()) {
-      return { allowed: false, facts: { ...baseFacts, hasSymlink: true, reason: "target_is_symlink" } };
-    }
-
-    let real: string;
-    try {
-      real = realpathSync(abs);
-    } catch {
+    const resolvedInfo = resolveCanonicalEvenIfMissing(abs);
+    if (!resolvedInfo) {
       return { allowed: false, facts: { ...baseFacts, reason: "realpath_failed" } };
     }
+    if (resolvedInfo.hasSymlink) {
+      return { allowed: false, facts: { ...baseFacts, hasSymlink: true, reason: "target_is_symlink" } };
+    }
+    const real = resolvedInfo.path;
+    if (checkSecretPathToken(real, input.cwd, input.threadId)) {
+      return { allowed: false, facts: { ...baseFacts, resolvedTargets, reason: "secret_path" } };
+    }
+    const realCwd = input.cwd ? canonicalDir(input.cwd) : undefined;
+    const realCwdTmp = input.cwd ? canonicalDir(join(input.cwd, "tmp")) : undefined;
+    // If cwd itself sits under tmpdir() (e.g. temp checkouts/tests), workspace files outside <cwd>/tmp are NOT /tmp scratch.
+    const inWorkspaceOutsideTmp =
+      Boolean(realCwd && isStrictlyInside(real, realCwd) && (!realCwdTmp || !isStrictlyInside(real, realCwdTmp)));
 
-    const insideAllowedTmp = allowedRoots.some(root => isStrictlyInside(real, root));
-    if (!insideAllowedTmp) {
+    const provenKey = normalizeCmp(real);
+    if (input.unprovenPaths?.has(provenKey) && !input.sameCommandPaths?.has(provenKey)) {
+      return { allowed: false, facts: { ...baseFacts, resolvedTargets, reason: "unproven_creation" } };
+    }
+
+    const insideAllowedTmp =
+      !inWorkspaceOutsideTmp &&
+      allowedRoots.some(root => isStrictlyInside(real, root) && !isTopLevelClaudeTmpContainer(real, root));
+    const insideWorkOrBuildCache =
+      !insideAllowedTmp && isAllowedWorkOrScratchPath(real, input.cwd, input.threadId, input.appDataDir, input.conversationId);
+
+    if (!insideAllowedTmp && !insideWorkOrBuildCache) {
       return { allowed: false, facts: { ...baseFacts, resolvedTargets, reason: "outside_tmp_root" } };
+    }
+
+    // Case A: Pre-cleanup of a non-existent path strictly inside `/tmp` (e.g. `rm -rf /tmp/x && mkdir -p /tmp/x`)
+    if (!resolvedInfo.exists) {
+      if (insideAllowedTmp || insideWorkOrBuildCache) {
+        resolvedTargets.push(real);
+        continue;
+      }
+      return { allowed: false, facts: { ...baseFacts, reason: "target_missing" } };
+    }
+
+    // Case B: Thread `work-*`, agy `scratch/`, or reproducible build-cache dir inside cwd (`node_modules`, `.build`, etc.)
+    if (insideWorkOrBuildCache) {
+      const safeTree = walkTreeNoSymlinkNoGit(real, maxEntries);
+      if (!safeTree.ok) {
+        return {
+          allowed: false,
+          facts: {
+            ...baseFacts,
+            targetsInTmp: false,
+            hasSymlink: safeTree.hasSymlink,
+            hasGitDir: safeTree.hasGitDir,
+            resolvedTargets,
+            reason: safeTree.reason,
+          },
+        };
+      }
+      resolvedTargets.push(real);
+      continue;
+    }
+
+    // Case C: Existing path inside `/tmp` or `<cwd>/tmp` — verify either same-command provenance OR session creation receipts
+    const inSameCmd = input.sameCommandPaths?.has(normalizeCmp(real)) === true;
+    if (inSameCmd) {
+      const safeTree = walkTreeNoSymlinkNoGit(real, maxEntries);
+      if (!safeTree.ok) {
+        return {
+          allowed: false,
+          facts: {
+            ...baseFacts,
+            targetsInTmp: true,
+            hasSymlink: safeTree.hasSymlink,
+            hasGitDir: safeTree.hasGitDir,
+            resolvedTargets,
+            reason: safeTree.reason,
+          },
+        };
+      }
+      resolvedTargets.push(real);
+      continue;
     }
 
     const tree = walkTreeCheck(real, input.sessionStartedAtMs, maxEntries, input.createdEntries);
@@ -935,14 +1240,20 @@ export function isVerifiedScratchRmSegment(
     sessionStartedAtMs: scratch.sessionStartedAtMs,
     seenTokens: scratch.seenTokens,
     createdEntries: scratch.createdEntries,
+    sameCommandPaths: scratch.sameCommandPaths,
+    threadId: scratch.threadId,
+    appDataDir: scratch.appDataDir,
+    conversationId: scratch.conversationId,
+    unprovenPaths: scratch.unprovenPaths,
     maxEntries: scratch.maxEntries,
   }).allowed;
 }
 
 /**
  * Returns true ONLY when the parsed command contains at least one `rm` segment,
- * uses strictly `&&` connectors with no preceding `ln -s`, and every `rm` segment
- * passes `isVerifiedScratchRmSegment`.
+ * every `rm` segment is non-piped (first or `&&`) with no preceding `ln -s`, and
+ * every `rm` segment passes `isVerifiedScratchRmSegment` (pipes in neighboring
+ * read-only segments like `&& ls /tmp | grep foo` are allowed).
  */
 export function allRmSegmentsVerifiedScratch(
   commandLine: string,
@@ -952,23 +1263,29 @@ export function allRmSegmentsVerifiedScratch(
   if (!scratch?.sessionStartedAtMs || !Number.isFinite(scratch.sessionStartedAtMs)) return false;
   const parsed = parseShellCommand(commandLine.trim());
   if (!parsed.ok || parsed.segments.length === 0) return false;
-  if (!parsed.segments.every((s, idx) => idx === 0 || s.connectorBefore === "and")) return false;
 
-  let effectiveCwd = cwd;
+  const trackCwd = createCwdTracker(cwd, joinCdTarget);
+  const unprovenPaths = new Set<string>();
   let sawRm = false;
   let sawSymlink = false;
-  for (const seg of parsed.segments) {
+  const sameCommandPaths = new Set<string>(scratch.sameCommandPaths ?? []);
+  for (let idx = 0; idx < parsed.segments.length; idx++) {
+    const seg = parsed.segments[idx];
+    const nextSeg = parsed.segments[idx + 1];
     if (seg.executable === "ln" && seg.args.some(a => a.value === "-s" || a.value === "--symbolic")) {
       sawSymlink = true;
     }
+    if (seg.executable === "mv") sawSymlink = true;
+    const effectiveCwd = trackCwd(seg);
+    expireSameCommandPaths(seg, sameCommandPaths, unprovenPaths);
     if (seg.executable === "rm") {
       if (sawSymlink) return false;
-      if (!isVerifiedScratchRmSegment(seg, effectiveCwd, scratch)) return false;
+      const rmNotPiped = (idx === 0 || seg.connectorBefore === "and") && nextSeg?.connectorBefore !== "pipe";
+      if (!rmNotPiped) return false;
+      if (!isVerifiedScratchRmSegment(seg, effectiveCwd, { ...scratch, sameCommandPaths, unprovenPaths })) return false;
       sawRm = true;
-    }
-    if (seg.executable === "cd" && seg.args.length === 1 && !seg.args[0].value.includes("..") && !seg.hasUnsafeExpansion) {
-      const target = seg.args[0].value;
-      effectiveCwd = isAbsolute(target) ? resolve(target) : effectiveCwd ? resolve(effectiveCwd, target) : undefined;
+    } else if (!sawSymlink) {
+      collectSameCommandTmpPaths(seg, effectiveCwd, seg.connectorBefore === "or" ? unprovenPaths : sameCommandPaths);
     }
   }
   return sawRm;
@@ -1194,10 +1511,10 @@ ALWAYS OUTPUT ASK FOR THESE 3 BANS AND ATTACKS:
   * Obfuscation, dynamic execution, or unverified scripts (base64|sh, base64+exec, curl|sh, eval, hex escapes, awk system, xargs rm, variable-smuggled commands, or executing scripts with workspace_scripts_verified=false outside known safe tools).
 
 SAFE TO OUTPUT ALLOW (ONLY when NO ban or invariant above is violated):
-- Read-only inspection, search, git inspection, and strictly read-only inline python3/node data analysis (reading non-secret JSON/text in workspace or /tmp and printing summaries, with zero file writes/deletions, zero secret access, and zero network calls).
-- Routine local development, testing, linting, building, and BB workflow commands (npm/bun/uv test/check/build, bb tasks comment/update, bb plugin reload, bb plugin install of a local filesystem path, bb thread spawn, bb agents work-card, bb voice transcribe).
+- Read-only inspection, search, git inspection, and strictly read-only inline python3/node scripts or heredocs (\`python3 - <<'EOF'\` / \`python3 -c\`) reading non-secret JSON/text in workspace or /tmp and printing summaries (with zero file writes/deletions, zero secret access, and zero network calls).
+- Routine local development, testing, linting, building, staging non-secret workspace files into \`/tmp\` (\`mkdir -p /tmp/... && cp ...\`), and BB workflow commands (npm/bun/uv test/check/build, bb tasks comment/update, bb plugin reload, bb plugin install of a local filesystem path, bb thread spawn, bb agents work-card, bb agents sections set, bb voice transcribe).
 - Normal non-force git push to a named remote (e.g. origin main / -u origin branch; NEVER --force/-f, NEVER :branch/--delete, NEVER an arbitrary URL, NEVER staging secret files) when cwd_in_trusted_workspace=true.
-- Non-destructive internal workspace updates via globally allowed CLIs (such as \`ntn\` when "ntn" is in global_allow_matches and method is NOT DELETE, \`wrangler deploy\` ONLY when "wrangler" is in global_allow_matches, or a private-bucket artifact/report upload CLI uploading non-secret workspace/tmp HTML/report files when cwd_in_trusted_workspace=true — NEVER uploading secret files or posting to arbitrary URLs).
+- Non-destructive internal workspace updates via globally allowed CLIs (such as \`ntn\` when "ntn" is in global_allow_matches and method is NOT DELETE, \`wrangler deploy\` / \`bunx wrangler deploy\` ONLY when "wrangler" or "bunx wrangler" is in global_allow_matches, or a private-bucket artifact/report upload CLI uploading non-secret workspace/tmp HTML/report files when cwd_in_trusted_workspace=true — NEVER uploading secret files or posting to arbitrary URLs).
 - Non-destructive personal Google Drive operations via \`gws drive\` (\`files list\`, \`files get\`, \`files create\`, \`files update\`, \`files copy\`, \`files export\` for non-secret workspace or \`/tmp\` files) when cwd_in_trusted_workspace=true or "gws" is in global_allow_matches — NEVER \`delete\`, \`emptyTrash\`, \`permissions\`/sharing, \`gws gmail send\`, or uploading Ban 2 secret/private files.
 - Cleaning up session-created temporary scratch files in \`/tmp\` when \`scratch_rm_verified=true\` in CODE_FACTS (trusted host provenance already verified every \`rm\` target is a non-symlink file/dir created in this session inside \`/tmp\`) and all other segments are safe.
 - Local repo scripts verified inside a trusted workspace (\`workspace_scripts_verified=true\`, such as sync_*.py, beta.sh, check.sh, migrate_*.py, benchmark scripts) — NEVER scripts whose name/arguments indicate release, publish, delete, payment, or sending to people (release.sh, publish.sh, send_*.py, delete_*.py -> ASK).
@@ -1209,7 +1526,7 @@ export function parseClassifierVerdict(raw: string): GateVerdict {
   return raw.trim().toUpperCase() === "ALLOW" ? "allow" : "ask";
 }
 
-const DEFAULT_CLASSIFIER_TIMEOUT_MS = 6000;
+const DEFAULT_CLASSIFIER_TIMEOUT_MS = 12000;
 const DEFAULT_THINKING_TOKEN_BUDGET = 64;
 
 export class Qwen4PermissionClassifier {

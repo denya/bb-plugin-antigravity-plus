@@ -363,8 +363,10 @@ test('session grants offer allow_for_session on MCP/command approvals, auto-allo
     },
   });
 
+  const scopedTitle = (tool) => `MCP Tool telegram-mcp/${tool} [server=telegram-mcp, chat_id=1001]`;
+
   // 1. First telegram-mcp/delete_messages_bulk call gets allow_for_session injected.
-  const first = mcpApproval(101, 'call-16', 'delete_messages_bulk', 'telegram-mcp / delete_messages_bulk');
+  const first = mcpApproval(101, 'call-16', 'delete_messages_bulk', scopedTitle('delete_messages_bulk'));
   assert.deepEqual(c.decideApproval(first), { kind: 'forward' });
   assert.equal(c.prepareApprovalForClient(first), true);
   assert.deepEqual(first.params.payload.availableDecisions, ['allow_once', 'allow_for_session', 'deny']);
@@ -374,12 +376,12 @@ test('session grants offer allow_for_session on MCP/command approvals, auto-allo
   const forwarded = JSON.parse(c.handleApprovalResponse(JSON.parse(rawReply), rawReply));
   assert.equal(forwarded.result.decision, 'allow_once');
 
-  // 3. Subsequent calls to the same MCP tool (different itemId / chat) auto-approve!
-  const second = mcpApproval(102, 'call-17', 'delete_messages_bulk', 'telegram-mcp / delete_messages_bulk');
+  // 3. Subsequent calls to the same MCP tool and chat (different itemId) auto-approve!
+  const second = mcpApproval(102, 'call-17', 'delete_messages_bulk', scopedTitle('delete_messages_bulk'));
   assert.deepEqual(c.decideApproval(second), { kind: 'allow', decision: 'allow_once' });
 
   // 4. A different MCP tool on the same server still prompts.
-  const otherTool = mcpApproval(103, 'call-18', 'delete_chat_history', 'telegram-mcp / delete_chat_history');
+  const otherTool = mcpApproval(103, 'call-18', 'delete_chat_history', scopedTitle('delete_chat_history'));
   assert.deepEqual(c.decideApproval(otherTool), { kind: 'forward' });
 
   // 5. Generic wrapper tools (e.g. bb_mcp_call_tool) do NOT get synthetic allow_for_session.
@@ -428,5 +430,61 @@ test('session grants offer allow_for_session on MCP/command approvals, auto-allo
 
   // 8. thread/stop clears all session grants.
   c.onThreadStop('sess-t');
-  assert.deepEqual(c.decideApproval(mcpApproval(108, 'call-20', 'delete_messages_bulk', 'telegram-mcp / delete_messages_bulk')), { kind: 'forward' });
+  assert.deepEqual(c.decideApproval(mcpApproval(108, 'call-20', 'delete_messages_bulk', scopedTitle('delete_messages_bulk'))), { kind: 'forward' });
+});
+
+// Shape the SDK bridge emits for agy MCP calls (ACP kind "execute").
+const mcpCommandCard = (id, command, availableDecisions = ['allow_once', 'deny']) => ({
+  jsonrpc: '2.0',
+  id,
+  method: 'interaction/request',
+  params: {
+    threadId: 't-scope',
+    payload: {
+      kind: 'approval',
+      subject: { kind: 'command', itemId: `item-${id}`, command, cwd: null, actions: [{ type: 'unknown', command }], sessionGrant: null },
+      reason: null,
+      availableDecisions: [...availableDecisions],
+    },
+  },
+});
+
+test('destructive MCP session grants scope to server/account/target and expire after 15 minutes', () => {
+  let fakeNow = 1_000_000;
+  const c = createSubagentController({ now: () => fakeNow });
+  c.commitPolicyInput({ method: 'thread/start', threadId: 't-scope', requestOptions: { permissionMode: 'auto' }, wireDowngradedFromFull: false });
+  const card = (id, scope, decisions) => mcpCommandCard(id, `MCP Tool telegram-mcp/delete_messages_bulk [${scope}]`, decisions);
+  const grant = (message) => {
+    c.prepareApprovalForClient(message);
+    const reply = JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { decision: 'allow_for_session', grantedPermissions: null } });
+    return JSON.parse(c.handleApprovalResponse(JSON.parse(reply), reply)).result.decision;
+  };
+  const base = 'server=telegram-mcp, account=main, chat_id=1001';
+
+  // Even when the CLI offers allow_for_session itself, it must not receive it.
+  assert.equal(grant(card(201, `${base}, messages=5`, ['allow_once', 'allow_for_session', 'deny'])), 'allow_once');
+  assert.deepEqual(c.decideApproval(card(202, `${base}, messages=2`)), { kind: 'allow', decision: 'allow_once' });
+  for (const other of [
+    'server=telegram-mcp, account=main, chat_id=2002',
+    'server=telegram-mcp, account=work, chat_id=1001',
+    'server=other, account=main, chat_id=1001',
+    `${base}, user_id=7`,
+  ]) {
+    assert.deepEqual(c.decideApproval(card(203, other)), { kind: 'forward' }, other);
+  }
+  fakeNow += 15 * 60_000 + 1;
+  assert.deepEqual(c.decideApproval(card(204, base)), { kind: 'forward' });
+
+  // No determinable chat scope: no session grant, and an upstream offer is removed.
+  for (const command of [
+    'MCP Tool delete_messages_bulk',
+    'MCP Tool telegram-mcp/delete_messages_bulk [server=telegram-mcp, account=main]',
+    'MCP Tool telegram-mcp/delete_messages_bulk [server=telegram-mcp, chat_id=1001, unscoped=1]',
+    'MCP Tool telegram-mcp/delete_messages_bulk [chat_id=a] [chat_id=b]',
+    'MCP Tool bb-bridge/bb_call_tool [server=bb-bridge, unscoped=1]',
+  ]) {
+    const message = mcpCommandCard(205, command, ['allow_once', 'allow_for_session', 'deny']);
+    c.prepareApprovalForClient(message);
+    assert.deepEqual(message.params.payload.availableDecisions, ['allow_once', 'deny'], command);
+  }
 });

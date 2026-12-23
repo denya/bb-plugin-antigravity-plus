@@ -78,6 +78,8 @@ import {
 import {
   buildCommandCodeFacts,
   createSettingsPermissionsLoader,
+  extractFilePaths,
+  extractMcpTarget,
   extractMcpToolLabel,
   settingsPermissionDecision,
   type SettingsPermissionsLoader,
@@ -904,6 +906,134 @@ function extractShellCommandFromPermission(message: Json): { commandLine: string
   return { commandLine, bypassSandbox: rawInput?.BypassSandbox === true };
 }
 
+const SAFE_MCP_SCOPE_KEYS = [
+  "chat_id",
+  "peer",
+  "channel_id",
+  "dialog_id",
+  "chat",
+  "username",
+  "user_id",
+  "bank_id",
+  "environment_id",
+  "folder_id",
+  "document_id",
+] as const;
+/** Arguments that pick items inside the scope rather than a different target. */
+const VOLATILE_MCP_ARG_KEYS = new Set(["message_ids", "ids", "message_id", "max_id", "revoke"]);
+const MAX_MCP_SCOPE_VALUE = 128;
+
+function encodeMcpScopeValue(value: unknown): string | undefined {
+  const text = typeof value === "string" ? value : Number.isSafeInteger(value) ? String(value) : "";
+  if (!text || text.length > MAX_MCP_SCOPE_VALUE) return undefined;
+  try {
+    return encodeURIComponent(text);
+  } catch {
+    return undefined; // lone surrogate
+  }
+}
+
+/**
+ * Builds `MCP Tool <label> [server=..., account=..., chat_id=..., messages=N]` from the structured
+ * call only. Values are percent-encoded so argument text cannot forge a scope, and `unscoped=1`
+ * tells the session-grant parser that the target could not be fully determined.
+ */
+function mcpCardTitle(toolCall: Json, target: NonNullable<ReturnType<typeof extractMcpTarget>>): string {
+  const label = target.kind === "lazy"
+    ? `${encodeURIComponent(target.server)}/${encodeURIComponent(target.tool)}`
+    : encodeURIComponent(target.name);
+  let args: unknown = target.kind === "lazy" ? toolCall.rawInput?.Arguments : toolCall.rawInput;
+  if (typeof args === "string") {
+    try { args = JSON.parse(args); } catch { args = undefined; }
+  }
+  const parts: string[] = [];
+  let unscoped = !isPlainObject(args);
+  const add = (key: string, value: unknown) => {
+    if (value === undefined || value === null) return;
+    const encoded = encodeMcpScopeValue(value);
+    if (encoded === undefined) unscoped = true;
+    else parts.push(`${key}=${encoded}`);
+  };
+  if (target.kind === "lazy") add("server", target.server);
+  if (isPlainObject(args)) {
+    add("account", args.account);
+    for (const key of SAFE_MCP_SCOPE_KEYS) add(key, args[key]);
+    const known = new Set<string>(["account", ...SAFE_MCP_SCOPE_KEYS]);
+    if (Object.keys(args).some(key => !known.has(key) && !VOLATILE_MCP_ARG_KEYS.has(key))) unscoped = true;
+    if (Array.isArray(args.message_ids)) parts.push(`messages=${args.message_ids.length}`);
+    else if (Array.isArray(args.ids)) parts.push(`items=${args.ids.length}`);
+  }
+  if (unscoped) parts.push("unscoped=1");
+  return parts.length > 0 ? `MCP Tool ${label} [${parts.join(", ")}]` : `MCP Tool ${label}`;
+}
+
+/**
+ * Non-destructively enriches forwarded approval cards with non-secret target details:
+ * - MCP calls (e.g. `delete_messages_bulk`): appends `[chat_id=..., messages=N]` to `toolCall.title`
+ *   so the user sees which chat/resource is affected and session grants can scope to that chat.
+ * - File writes/edits: populates `toolCall.locations` and path in `title` when missing so BB
+ *   displays the target path instead of `writeScope: null`.
+ */
+function enrichPermissionRequestLine(line: string, message: Json): string {
+  const toolCall = message?.params?.toolCall;
+  if (!isPlainObject(toolCall)) return line;
+  const rawInput = isPlainObject(toolCall.rawInput) ? toolCall.rawInput : undefined;
+  const name = typeof toolCall.name === "string" ? toolCall.name : "";
+  let nextRawInput: unknown = toolCall.rawInput;
+  const title = typeof toolCall.title === "string" ? toolCall.title : "";
+
+  let nextTitle = title;
+  let nextLocations: unknown = toolCall.locations;
+  let changed = false;
+
+  // 1. Rebuild MCP titles from structured input; never trust a bracket already in the title.
+  const target = extractMcpTarget(toolCall);
+  if (target) {
+    nextTitle = mcpCardTitle(toolCall, target);
+    changed = nextTitle !== title;
+    // The SDK bridge prefers `rawInput.command` over the title for command cards.
+    if (rawInput && "command" in rawInput) {
+      const { command: _command, ...others } = rawInput;
+      nextRawInput = others;
+      changed = true;
+    }
+  } else if (/^MCP Tool\b[^[]*\[/.test(title)) {
+    nextTitle = title.slice(0, title.indexOf("[")).trim();
+    changed = true;
+  }
+
+  // 2. Enrich file write/edit cards so target path / writeScope is visible
+  const isWrite = name === "write_file" || name === "edit_file" || toolCall.kind === "edit";
+  if (isWrite) {
+    const paths = extractFilePaths(toolCall);
+    if (paths.length > 0) {
+      if (!Array.isArray(toolCall.locations) || toolCall.locations.length === 0) {
+        nextLocations = paths.map(p => ({ path: p }));
+        changed = true;
+      }
+      if (!title || !paths.some(p => title.includes(p))) {
+        const preview = paths.slice(0, 2).join(", ");
+        nextTitle = title ? `${title} (${preview})` : `Write ${preview}`;
+        changed = true;
+      }
+    }
+  }
+
+  if (!changed) return line;
+  return JSON.stringify({
+    ...message,
+    params: {
+      ...message.params,
+      toolCall: {
+        ...toolCall,
+        ...(nextTitle !== title ? { title: nextTitle } : {}),
+        ...(nextLocations !== toolCall.locations ? { locations: nextLocations } : {}),
+        ...(nextRawInput !== toolCall.rawInput ? { rawInput: nextRawInput } : {}),
+      },
+    },
+  });
+}
+
 function allowOnceOptionId(options: unknown): string | undefined {
   if (!Array.isArray(options)) return undefined;
   const option = options.find((c: Json) => c?.kind === "allow_once" && typeof c.optionId === "string");
@@ -1147,6 +1277,7 @@ export class AgyAcpProxy {
       const session = canAutoApprove ? this.sessions.get(sessionId) : undefined;
       const sessionCwd = typeof session?.cwd === "string" ? session.cwd : undefined;
       const shellInfo = extractShellCommandFromPermission(message);
+      const forwardLine = enrichPermissionRequestLine(line, message);
 
       if (session) {
         const bbOptionId = bbBridgeAllowOptionId(message, session.mcpServers);
@@ -1167,11 +1298,18 @@ export class AgyAcpProxy {
             sessionCwd,
           );
         }
-        const scratchContext = scratchTracker.getContext();
-
+        const scratchContext = {
+          ...scratchTracker.getContext(),
+          threadId: this.options.threadId,
+          appDataDir: this.settingsPermissions.appDataDir,
+          conversationId: sessionId,
+        };
         if (session.modeId === "auto") {
           const rules = this.settingsPermissions.load(sessionCwd, this.classifierActiveEnabled);
           const policyVersion = this.classifierActiveEnabled ? 3 : 1;
+          const allRmVerifiedScratch = shellInfo
+            ? allRmSegmentsVerifiedScratch(shellInfo.commandLine, sessionCwd, scratchContext)
+            : false;
           const policy = {
             cwd: sessionCwd,
             activeQwen: this.classifierActiveEnabled,
@@ -1179,6 +1317,7 @@ export class AgyAcpProxy {
             threadId: this.options.threadId,
             mcpServers: session.mcpServers,
             appDataDir: this.settingsPermissions.appDataDir,
+            allRmVerifiedScratch,
             isVerifiedScratchRmSegment: (seg: Parameters<typeof isVerifiedScratchRmSegment>[0], cwd?: string) =>
               isVerifiedScratchRmSegment(seg, cwd, scratchContext),
             log: this.options.log,
@@ -1243,30 +1382,30 @@ export class AgyAcpProxy {
                   }
                 : {}),
             });
-            return this.options.toClient(line);
-          }
+              return this.options.toClient(forwardLine);
+            }
 
-          // Layer 2: Explicit static `ask` red line & protected file/MCP guards — NEVER overridable by Layer 4 or Layer 5 LLM.
-          if (decision?.kind === "ask") {
-            this.permissionRequests.set(message.id, {
-              sessionId,
-              rejectOptionIds: rejectOptionIds(message.params.options),
-              ...(this.auditLogger
-                ? {
-                    audit: {
-                      sessionId,
-                      mode: session.modeId,
-                      tool: typeof message.params?.toolCall?.name === "string" ? message.params.toolCall.name : "run_command",
-                      target: "",
-                      commandHead,
-                      layer: "layer2_static_ask",
-                      reason: decision.reason ?? "static_ask",
-                    },
-                  }
-                : {}),
-            });
-            return this.options.toClient(line);
-          }
+            // Layer 2: Explicit static `ask` red line & protected file/MCP guards — NEVER overridable by Layer 4 or Layer 5 LLM.
+            if (decision?.kind === "ask") {
+              this.permissionRequests.set(message.id, {
+                sessionId,
+                rejectOptionIds: rejectOptionIds(message.params.options),
+                ...(this.auditLogger
+                  ? {
+                      audit: {
+                        sessionId,
+                        mode: session.modeId,
+                        tool: typeof message.params?.toolCall?.name === "string" ? message.params.toolCall.name : "run_command",
+                        target: "",
+                        commandHead,
+                        layer: "layer2_static_ask",
+                        reason: decision.reason ?? "static_ask",
+                      },
+                    }
+                  : {}),
+              });
+              return this.options.toClient(forwardLine);
+            }
 
           // Layer 4: Deterministic Structural Safe Allow (only reached when Layer 1 & Layer 2 did not flag an invariant).
           if (decision?.kind === "allow") {
@@ -1335,7 +1474,7 @@ export class AgyAcpProxy {
                     }
                   : {}),
               });
-              return this.options.toClient(line);
+              return this.options.toClient(forwardLine);
             }
 
             const pending = { sessionId };
@@ -1353,6 +1492,9 @@ export class AgyAcpProxy {
                 threadId: this.options.threadId,
                 activeQwen: true,
                 appDataDir: this.settingsPermissions.appDataDir,
+                allRmVerifiedScratch,
+                isVerifiedScratchRmSegment: (seg: Parameters<typeof isVerifiedScratchRmSegment>[0], cwd?: string) =>
+                  isVerifiedScratchRmSegment(seg, cwd, scratchContext),
               });
               this.pendingClassifications.delete(reqId);
               if (latest?.kind === "deny") {
@@ -1401,12 +1543,12 @@ export class AgyAcpProxy {
                     }
                   : {}),
               });
-              this.options.toClient(line);
+              this.options.toClient(forwardLine);
             }).catch(() => {
               if (this.pendingClassifications.get(reqId) !== pending) return;
               this.pendingClassifications.delete(reqId);
               this.permissionRequests.set(reqId, { sessionId, rejectOptionIds: reqRejects });
-              this.options.toClient(line);
+              this.options.toClient(forwardLine);
             });
             return;
           }
@@ -1440,13 +1582,14 @@ export class AgyAcpProxy {
                 shadowPromise,
               },
             });
-            return this.options.toClient(line);
+            return this.options.toClient(forwardLine);
           }
         }
       }
       if (typeof sessionId === "string") {
         this.permissionRequests.set(message.id, { sessionId, rejectOptionIds: rejectOptionIds(message.params.options) });
       }
+      return this.options.toClient(forwardLine);
     }
     if (message?.method === "elicitation/create" && isRequest(message) &&
         message.params?.mode === "form" && message.params.message === "The agent has a question.") {
