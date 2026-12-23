@@ -59,6 +59,8 @@ export interface PendingSubagentPolicyInput {
 
 const MAX_SESSION_GRANTS_PER_THREAD = 256;
 const MAX_PENDING_SESSION_APPROVALS = 512;
+const DESTRUCTIVE_MCP_GRANT_TTL_MS = 15 * 60_000;
+const DESTRUCTIVE_MCP_TOOL_RE = /(?:delete|remove|ban|kick|leave|block|purge|clear|drop|wipe)/i;
 const GENERIC_SESSION_GRANT_TOOLS = new Set([
   "",
   "tool",
@@ -333,34 +335,103 @@ function transformOutboundRequest(
   return { line: JSON.stringify(transformed), parsed: transformed, wireDowngradedFromFull: downgradeWireFromFull };
 }
 
-function computeSessionGrantKey(subject: Record<string, unknown>): string | null {
+interface SessionGrantSpec {
+  readonly key: string;
+  readonly ttlMs: number | null;
+}
+
+// Mirrors the `acp-proxy.ts` card encoding: fully anchored, known keys, percent-encoded values.
+const MCP_CARD_PART = String.raw`[a-z_]+=[A-Za-z0-9._~%!'()*-]+`;
+const MCP_CARD_RE = new RegExp(String.raw`^MCP Tool ([A-Za-z0-9._~%!'()*/-]+) \[(${MCP_CARD_PART}(?:, ${MCP_CARD_PART})*)\]$`);
+const MCP_TARGET_KEYS = new Set([
+  "chat_id", "peer", "channel_id", "dialog_id", "chat", "username", "user_id",
+  "bank_id", "environment_id", "folder_id", "document_id",
+]);
+const MCP_VOLATILE_KEYS = new Set(["messages", "items"]);
+/** Bridge wrappers hide the real tool and target behind their arguments. */
+const MCP_WRAPPER_TOOL_RE = /(?:bb_call_tool|bb_mcp_call_tool|call_mcp_tool)/;
+
+/** Returns the grant scope of a proxy-built MCP card, or null when no target can be determined. */
+function parseMcpCardScope(card: string): string | null {
+  const match = MCP_CARD_RE.exec(card);
+  if (!match) return null;
+  const stable: string[] = [];
+  let sawTarget = false;
+  for (const part of match[2].split(", ")) {
+    const key = part.slice(0, part.indexOf("="));
+    if (MCP_VOLATILE_KEYS.has(key)) continue;
+    if (MCP_TARGET_KEYS.has(key)) sawTarget = true;
+    else if (key !== "server" && key !== "account") return null;
+    stable.push(part);
+  }
+  return sawTarget ? `${match[1]}\0${stable.join(",")}` : null;
+}
+
+/** The MCP tool a card names, for both `tool_use` subjects and `MCP Tool ...` command cards. */
+function mcpCardTool(subject: Record<string, unknown>): { tool: string; card: string } | null {
+  if (subject.kind === "tool_use") {
+    const presentation = isRecord(subject.presentation) ? subject.presentation : null;
+    const card = typeof presentation?.title === "string" ? presentation.title.trim() : "";
+    return { tool: typeof subject.tool === "string" ? subject.tool.trim() : "", card };
+  }
+  if (subject.kind === "command" && typeof subject.command === "string" && subject.command.startsWith("MCP Tool ")) {
+    const card = subject.command.trim();
+    const label = card.slice("MCP Tool ".length).split(" [")[0];
+    // Skip the server segment so a server's name does not classify all of its tools.
+    return { tool: label.slice(label.indexOf("/") + 1), card };
+  }
+  return null;
+}
+
+function isDestructiveMcpSubject(subject: Record<string, unknown>): boolean {
+  const mcp = mcpCardTool(subject);
+  return mcp !== null && (DESTRUCTIVE_MCP_TOOL_RE.test(mcp.tool) || MCP_WRAPPER_TOOL_RE.test(mcp.tool));
+}
+
+function computeSessionGrantSpec(subject: Record<string, unknown>): SessionGrantSpec | null {
   if (subject.kind === "tool_use") {
     const tool = typeof subject.tool === "string" ? subject.tool.trim() : "";
     if (GENERIC_SESSION_GRANT_TOOLS.has(tool)) return null;
-    if (tool.startsWith("mcp_")) return `tool_use:mcp:${tool}`;
+  }
+  if (isDestructiveMcpSubject(subject)) {
+    const mcp = mcpCardTool(subject);
+    if (!mcp || MCP_WRAPPER_TOOL_RE.test(mcp.tool)) return null;
+    const scope = parseMcpCardScope(mcp.card);
+    return scope === null
+      ? null
+      : { key: `destructive-mcp:${mcp.tool}\0${scope}`, ttlMs: DESTRUCTIVE_MCP_GRANT_TTL_MS };
+  }
+  if (subject.kind === "tool_use") {
+    const tool = typeof subject.tool === "string" ? subject.tool.trim() : "";
+    if (tool.startsWith("mcp_")) return { key: `tool_use:mcp:${tool}`, ttlMs: null };
     const presentation = isRecord(subject.presentation) ? subject.presentation : null;
     const title = typeof presentation?.title === "string" ? presentation.title.trim() : "";
-    return `tool_use:${tool}\0${title}`;
+    return { key: `tool_use:${tool}\0${title}`, ttlMs: null };
   }
   if (subject.kind === "command") {
     const command = typeof subject.command === "string" ? subject.command.trim() : "";
     if (!command) return null;
     const cwd = typeof subject.cwd === "string" ? subject.cwd.trim() : "";
-    return `command:${cwd}\0${command}`;
+    return { key: `command:${cwd}\0${command}`, ttlMs: null };
   }
   if (subject.kind === "file_change") {
     const writeScope = typeof subject.writeScope === "string" ? subject.writeScope.trim() : "";
     if (!writeScope) return null;
-    return `file_change:${writeScope}`;
+    return { key: `file_change:${writeScope}`, ttlMs: null };
   }
   return null;
 }
 
-export function createSubagentController(options: { replyToBridge?: (line: string) => void } = {}) {
+function computeSessionGrantKey(subject: Record<string, unknown>): string | null {
+  return computeSessionGrantSpec(subject)?.key ?? null;
+}
+
+export function createSubagentController(options: { replyToBridge?: (line: string) => void; now?: () => number } = {}) {
+  const now = options.now ?? (() => Date.now());
   const policies = new Map<string, ThreadPolicy>();
   const releasedDisabledThreads = new BoundedSet<string>(512);
-  const sessionGrantsByThread = new Map<string, BoundedSet<string>>();
-  const pendingSessionApprovals = new BoundedMap<string | number, PendingSessionApproval>(MAX_PENDING_SESSION_APPROVALS);
+  const sessionGrantsByThread = new Map<string, BoundedMap<string, number | null>>();
+  const pendingSessionApprovals = new BoundedMap<string | number, PendingSessionApproval & { grantTtlMs?: number | null }>(MAX_PENDING_SESSION_APPROVALS);
 
   function clearSessionGrantsForThread(threadId: string): void {
     sessionGrantsByThread.delete(threadId);
@@ -369,17 +440,25 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
     }
   }
 
-  function addSessionGrant(threadId: string, grantKey: string): void {
+  function addSessionGrant(threadId: string, grantKey: string, ttlMs: number | null = null): void {
     let grants = sessionGrantsByThread.get(threadId);
     if (!grants) {
-      grants = new BoundedSet<string>(MAX_SESSION_GRANTS_PER_THREAD);
+      grants = new BoundedMap<string, number | null>(MAX_SESSION_GRANTS_PER_THREAD);
       sessionGrantsByThread.set(threadId, grants);
     }
-    grants.add(grantKey);
+    grants.set(grantKey, ttlMs === null ? null : now() + ttlMs);
   }
 
   function hasSessionGrant(threadId: string, grantKey: string): boolean {
-    return sessionGrantsByThread.get(threadId)?.has(grantKey) === true;
+    const grants = sessionGrantsByThread.get(threadId);
+    if (!grants) return false;
+    const expiresAt = grants.get(grantKey);
+    if (expiresAt === undefined) return false;
+    if (expiresAt !== null && now() >= expiresAt) {
+      grants.delete(grantKey);
+      return false;
+    }
+    return true;
   }
 
   function isSubagentsDisabled(threadId: string): boolean {
@@ -669,19 +748,27 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
   ): boolean {
     const envelope = parseApprovalEnvelope(message);
     if (!envelope) return false;
-    if (isSandboxEscape?.(envelope.payload, envelope.threadId)) return false;
-    if (!envelope.availableDecisions.includes("allow_once")) return false;
-    if (allowDecisionForPayload(envelope.payload, envelope.subject, envelope.availableDecisions).kind !== "allow") {
-      return false;
+    const destructive = isDestructiveMcpSubject(envelope.subject);
+    const grantSpec =
+      !isSandboxEscape?.(envelope.payload, envelope.threadId) &&
+      envelope.availableDecisions.includes("allow_once") &&
+      allowDecisionForPayload(envelope.payload, envelope.subject, envelope.availableDecisions).kind === "allow"
+        ? computeSessionGrantSpec(envelope.subject)
+        : null;
+    if (grantSpec === null) {
+      // An upstream `allow_for_session` would become a permanent, unscoped grant in the CLI.
+      if (!destructive || !envelope.availableDecisions.includes("allow_for_session")) return false;
+      envelope.payload.availableDecisions = envelope.availableDecisions.filter(d => d !== "allow_for_session");
+      return true;
     }
-    const grantKey = computeSessionGrantKey(envelope.subject);
-    if (grantKey === null) return false;
 
     const alreadyOffered = envelope.availableDecisions.includes("allow_for_session");
     pendingSessionApprovals.set(envelope.id, {
       threadId: envelope.threadId,
-      grantKey,
-      injectedSessionDecision: !alreadyOffered,
+      grantKey: grantSpec.key,
+      grantTtlMs: grantSpec.ttlMs,
+      // Destructive grants live only here, with a TTL: never let the reply reach the CLI as-is.
+      injectedSessionDecision: destructive || !alreadyOffered,
     });
     if (alreadyOffered) return false;
 
@@ -703,7 +790,7 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
     pendingSessionApprovals.delete(parsed.id);
     const result = isRecord(parsed.result) ? parsed.result : null;
     if (result?.decision !== "allow_for_session") return line;
-    addSessionGrant(pending.threadId, pending.grantKey);
+    addSessionGrant(pending.threadId, pending.grantKey, pending.grantTtlMs ?? null);
     if (!pending.injectedSessionDecision) return line;
     return JSON.stringify({ ...parsed, result: { ...result, decision: "allow_once" } });
   }

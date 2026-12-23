@@ -643,3 +643,37 @@ export function summarizeCommandHead(commandLine: string): string {
   }
   return heads.join(" && ").slice(0, 48);
 }
+
+/** `cd` target the shell cannot resolve elsewhere (no `~`, `$`, `..`, globs, flags), else undefined. */
+export function literalCdTarget(seg: ParsedShellSegment): string | undefined {
+  if (seg.executable !== "cd" || seg.args.length !== 1 || seg.envAssignments.length > 0) return undefined;
+  if (seg.hasUnsafeExpansion || seg.hasUnsafeMeta) return undefined;
+  const target = seg.args[0].value;
+  if (!target || /^[-+=]|[~$`*?[\]{}<>()]|(?:^|\/)\.\.(?:\/|$)/.test(target)) return undefined;
+  return target;
+}
+
+const CWD_OPAQUE_RE = /^(?:[({]|(?:pushd|popd|chdir|builtin|command|source|eval|exec|noglob|time|if|then|else|elif|while|until|do|for|!|\.)$)/;
+
+/**
+ * Returns the cwd each successive segment is known to run in, or `undefined` once a
+ * directory change is non-literal, conditional, or not joined to it purely by `&&`.
+ */
+export function createCwdTracker(
+  initial: string | undefined,
+  join: (target: string, base: string | undefined) => string | undefined,
+): (seg: ParsedShellSegment) => string | undefined {
+  let cwd = initial;
+  let moved = false;
+  return seg => {
+    if (moved && seg.connectorBefore !== "and") cwd = undefined;
+    const at = cwd;
+    if (seg.executable === "cd" || CWD_OPAQUE_RE.test(seg.executable)) {
+      moved = true;
+      const conditional = seg.connectorBefore === "or" || seg.connectorBefore === "pipe";
+      const target = conditional ? undefined : literalCdTarget(seg);
+      cwd = target === undefined ? undefined : join(target, cwd);
+    }
+    return at;
+  };
+}

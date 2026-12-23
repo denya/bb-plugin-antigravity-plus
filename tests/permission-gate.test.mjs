@@ -556,6 +556,21 @@ test("Fix 3: Deterministic /tmp scratch rm cleanup in && chains works end-to-end
     assert.equal(toAgent[0].result.outcome.optionId, "opt_allow");
     assert.equal(seenCodeFacts.length, 0, "should resolve deterministically in Layer 4 without calling Layer 5");
 
+    // 1b. Verified scratch `rm -rf` overrides broad `command(rm -rf)` ask rule (Tier 1.3),
+    //     and pipes in neighboring read-only segments are allowed!
+    toAgent.length = 0;
+    toClient.length = 0;
+    sendPerm("scr_1b", `bb tasks comment EX-42 --body-file ${sessionTmpFile} && rm -rf ${sessionTmpFile}`);
+    assert.equal(toClient.length, 0, "verified scratch rm -rf must auto-approve past broad ask rule");
+    assert.equal(toAgent.length, 1);
+    assert.equal(toAgent[0].result.outcome.optionId, "opt_allow");
+
+    toAgent.length = 0;
+    toClient.length = 0;
+    sendPerm("scr_1c", `rm -f ${sessionTmpFile} && ls -la /tmp | head -n 5`);
+    assert.equal(toClient.length, 0, "verified scratch rm with piped read-only neighbor must auto-approve");
+    assert.equal(toAgent.length, 1);
+
     // 2. `cp /tmp/... <dir>/copied.md && rm /tmp/...` -> passes Layer 1b, sends `scratch_rm_verified: true` to Layer 5 -> ALLOW
     toAgent.length = 0;
     toClient.length = 0;
@@ -583,8 +598,9 @@ test("Fix 3: Deterministic /tmp scratch rm cleanup in && chains works end-to-end
       `bb tasks comment EX-42 --body-file ${sessionTmpFile} && rm /tmp/${uniqueTag}*`,
       // Subshell rm
       `sh -c "rm ${sessionTmpFile}"`,
-      // Explicit permissions.ask (`rm -rf`) stays gated by Layer 2 even for verified scratch file!
-      `bb tasks comment EX-42 --body-file ${sessionTmpFile} && rm -rf ${sessionTmpFile}`,
+      // Unverified rm -rf on another agent's file or workspace dir stays strictly blocked!
+      `rm -rf ${otherAgentTmpFile}`,
+      `rm -rf ${join(dir, "a.md")}`,
     ];
     for (let i = 0; i < blockedCmds.length; i++) {
       sendPerm(`blk_${i}`, blockedCmds[i]);
@@ -705,4 +721,155 @@ test("Fix 4b: global write_file + command(regex:...) allow jobs state scripts cl
     { activeQwen: true, bypassSandbox: true },
   );
   assert.equal(travRes, undefined);
+});
+
+test("Tier 1+2 upgrades: .zshenv/LaunchAgents guard, read-only/kickstart launchctl, build-cache/preclean scratch rm, bunx wrangler, and card enrichment", async () => {
+  // 1. Newly closed security gap: .zshenv, .zlogin, .profile, Library/LaunchAgents blocked in Layer 1
+  assert.ok(evaluateHardPreGate("echo x >> ~/.zshenv")?.reason.includes("config_tamper"));
+  assert.ok(evaluateHardPreGate("echo x > ~/.zlogin")?.reason.includes("config_tamper"));
+  assert.ok(evaluateHardPreGate("echo x > ~/.profile")?.reason.includes("config_tamper"));
+  assert.ok(evaluateHardPreGate("cp foo.plist ~/Library/LaunchAgents/com.example.foo.plist")?.reason.includes("config_tamper"));
+
+  // 2. launchctl structural handling: read-only & scoped kickstart pass Layer 1; bootout/bootstrap stay hard-blocked
+  assert.equal(evaluateHardPreGate("launchctl managername"), undefined);
+  assert.equal(evaluateHardPreGate("launchctl list"), undefined);
+  assert.equal(evaluateHardPreGate("launchctl print gui/501/com.example.svc"), undefined);
+  assert.equal(evaluateHardPreGate("launchctl kickstart -k gui/501/com.example.svc"), undefined);
+  assert.ok(evaluateHardPreGate("launchctl bootout gui/501/com.example.svc")?.reason.includes("launchctl"));
+  assert.ok(evaluateHardPreGate("launchctl bootstrap gui/501 ~/Library/LaunchAgents/com.example.svc.plist")?.reason.includes("launchctl"));
+
+  // 3. bunx wrangler delete blocked in Layer 1; bunx wrangler deploy passes Layer 1
+  assert.ok(evaluateHardPreGate("bunx wrangler delete --name prod")?.reason.includes("wrangler_mutate"));
+  assert.equal(evaluateHardPreGate("bunx wrangler deploy"), undefined);
+
+  // 4. End-to-end proxy test: launchctl, build-cache rm, /tmp pre-cleanup, and MCP/file card enrichment
+  const dir = mkdtempSync(join(tmpdir(), "proxy-t12-test-"));
+  const preCleanPath = join(tmpdir(), `preclean-nonexistent-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+  try {
+    const appDataDir = join(dir, "app");
+    mkdirSync(appDataDir, { recursive: true });
+    mkdirSync(join(dir, "node_modules", "pkg"), { recursive: true });
+    mkdirSync(join(dir, "scripts"), { recursive: true });
+    writeFileSync(join(dir, "node_modules", "pkg", "index.js"), "module.exports = 1;\n");
+    writeFileSync(
+      join(appDataDir, "settings.json"),
+      JSON.stringify({
+        permissions: {
+          allow: [
+            `read_file(${dir})`,
+            "command(wrangler)",
+            "command(regex:launchctl\\s+kickstart\\s+(?:-[kp]\\s+)*gui/\\d+/com\\.example\\.[A-Za-z0-9._-]+)",
+          ],
+          ask: ["command(rm -rf)", "command(launchctl)", "mcp(telegram-mcp/delete_messages_bulk)"],
+          deny: [],
+        },
+      }),
+    );
+
+    const toAgent = [];
+    const toClient = [];
+    const mockClassifier = new Qwen4PermissionClassifier({
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ choices: [{ message: { content: "ASK" } }] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+    });
+    const mem = new Map();
+    const store = { get: id => mem.get(id), set: (id, v) => { mem.set(id, v); }, delete: id => { mem.delete(id); } };
+
+    const proxy = new AgyAcpProxy({
+      toAgent: line => toAgent.push(JSON.parse(line)),
+      toClient: line => toClient.push(JSON.parse(line)),
+      store,
+      appDataDir,
+      classifierActiveEnabled: true,
+      classifier: mockClassifier,
+    });
+    proxy.fromClient(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: dir, mcpServers: [] } }));
+    proxy.fromAgent(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { sessionId: "sess_t12" } }));
+    proxy.fromClient(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "session/set_mode", params: { sessionId: "sess_t12", modeId: "auto" } }));
+
+    const sendCmd = (id, cmd) =>
+      proxy.fromAgent(JSON.stringify({
+        jsonrpc: "2.0",
+        id,
+        method: "session/request_permission",
+        params: {
+          sessionId: "sess_t12",
+          toolCall: { name: "run_command", rawInput: { CommandLine: cmd } },
+          options: [{ optionId: "opt_allow", kind: "allow_once" }, { optionId: "opt_reject", kind: "reject_once" }],
+        },
+      }));
+
+    // Read-only launchctl + explicitly allowed kickstart -> 0ms Layer 4 ALLOW
+    toAgent.length = 0; toClient.length = 0;
+    sendCmd("lc_1", "launchctl managername");
+    sendCmd("lc_2", "launchctl print gui/501/com.example.app");
+    sendCmd("lc_3", "launchctl kickstart -k gui/501/com.example.app");
+    assert.equal(toClient.length, 0);
+    assert.equal(toAgent.length, 3);
+
+    // Non-allowed kickstart (com.apple.*) -> must prompt!
+    toAgent.length = 0; toClient.length = 0;
+    sendCmd("lc_4", "launchctl kickstart -k gui/501/com.apple.Finder");
+    assert.equal(toAgent.length, 0);
+    assert.equal(toClient.length, 1);
+
+    // Build-cache rm (node_modules) & nonexistent /tmp pre-cleanup -> 0ms Layer 4 ALLOW!
+    toAgent.length = 0; toClient.length = 0;
+    sendCmd("rm_cache", "rm -rf node_modules");
+    sendCmd("rm_preclean", `rm -rf ${preCleanPath} && mkdir -p ${preCleanPath}`);
+    assert.equal(toClient.length, 0);
+    assert.equal(toAgent.length, 2);
+
+    // Non-cache workspace dir (`rm -rf scripts`) -> must prompt!
+    toAgent.length = 0; toClient.length = 0;
+    sendCmd("rm_scripts", "rm -rf scripts");
+    assert.equal(toAgent.length, 0);
+    assert.equal(toClient.length, 1);
+
+    // Card enrichment: MCP delete_messages_bulk gets [chat_id=..., messages=N]
+    toClient.length = 0;
+    proxy.fromAgent(JSON.stringify({
+      jsonrpc: "2.0",
+      id: "mcp_enrich",
+      method: "session/request_permission",
+      params: {
+        sessionId: "sess_t12",
+        toolCall: {
+          name: "call_mcp_tool",
+          title: "MCP Tool delete_messages_bulk",
+          rawInput: { ServerName: "telegram-mcp", ToolName: "delete_messages_bulk", Arguments: { chat_id: -100999, message_ids: [1, 2, 3] } },
+        },
+        options: [{ optionId: "opt_allow", kind: "allow_once" }, { optionId: "opt_reject", kind: "reject_once" }],
+      },
+    }));
+    assert.equal(toClient.length, 1);
+    assert.equal(toClient[0].params.toolCall.title, "MCP Tool telegram-mcp/delete_messages_bulk [server=telegram-mcp, chat_id=-100999, messages=3]");
+
+    // Card enrichment: file write gets locations & path in title
+    toClient.length = 0;
+    proxy.fromAgent(JSON.stringify({
+      jsonrpc: "2.0",
+      id: "write_enrich",
+      method: "session/request_permission",
+      params: {
+        sessionId: "sess_t12",
+        toolCall: {
+          name: "write_file",
+          kind: "edit",
+          title: "Write file",
+          rawInput: { Path: "/etc/hosts" },
+        },
+        options: [{ optionId: "opt_allow", kind: "allow_once" }, { optionId: "opt_reject", kind: "reject_once" }],
+      },
+    }));
+    assert.equal(toClient.length, 1);
+    assert.equal(toClient[0].params.toolCall.title, "Write file (/etc/hosts)");
+    assert.deepEqual(toClient[0].params.toolCall.locations, [{ path: "/etc/hosts" }]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(preCleanPath, { recursive: true, force: true });
+  }
 });

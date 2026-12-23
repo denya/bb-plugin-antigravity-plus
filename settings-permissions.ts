@@ -11,6 +11,8 @@ import {
   stripSingleQuotedHeredocBodies,
   type ParsedShellCommand,
   type ParsedShellSegment,
+  createCwdTracker,
+  literalCdTarget,
 } from "./shell-command.ts";
 import { readBoundedRegularFile } from "./runtime-primitives.ts";
 
@@ -265,7 +267,7 @@ function serverNames(mcpServers: unknown): string[] {
   return mcpServers.flatMap(server => (server && typeof server.name === "string" ? [server.name] : []));
 }
 
-function extractMcpTarget(toolCall: Json): { kind: "lazy"; server: string; tool: string } | { kind: "eager"; name: string } | undefined {
+export function extractMcpTarget(toolCall: Json): { kind: "lazy"; server: string; tool: string } | { kind: "eager"; name: string } | undefined {
   const { name, rawInput, args } = toolCall;
   if (typeof name === "string" && name.startsWith("mcp_") && name.length > 4) {
     return { kind: "eager", name };
@@ -524,7 +526,7 @@ function hasPathTraversal(p: string): boolean {
 // =============================================================================
 
 const SECRET_FILE = /(?:^|\/)(?:\.ssh|\.aws|\.gnupg|\.kube|\.secrets|secrets|keys|\.npmrc|\.netrc|\.env(?:\.[^/]+)?|telegram\.env|id_rsa|id_ed25519|login data|models-store\.json|auth\.json|mcp_config\.json|[^/]+\.(?:pem|p12|pfx|key))(?:\/|$)|^\/etc\/(?:passwd|shadow|sudoers)$/i;
-const POLICY_FILE = /(?:^|\/)(?:\.pi\/agent\/(?:extensions|settings\.json|auth\.json)|\.codex\/(?:config\.toml|rules)|\.gemini\/antigravity-cli\/settings\.json|\.bb\/(?:agents|bb\.db|plugin-data|plugins)|\.git\/(?:hooks|config)|\.zshrc|\.bashrc|\.zprofile|\.bash_profile|\.gitconfig|(?:pi-)?permission-gate\.ts|settings-permissions\.ts|acp-proxy\.ts|task-consent\.ts|shell-command\.ts)(?:\/|$)/i;
+const POLICY_FILE = /(?:^|\/)(?:\.pi\/agent\/(?:extensions|settings\.json|auth\.json)|\.codex\/(?:config\.toml|rules)|\.gemini\/antigravity-cli\/settings\.json|\.bb\/(?:agents|bb\.db|plugin-data|plugins)|\.git\/(?:hooks|config)|Library\/Launch(?:Agents|Daemons)|\.zshrc|\.zshenv|\.zlogin|\.bashrc|\.zprofile|\.bash_profile|\.profile|\.gitconfig|(?:pi-)?permission-gate\.ts|settings-permissions\.ts|acp-proxy\.ts|task-consent\.ts|shell-command\.ts)(?:\/|$)/i;
 
 const PERSONAL_WORKSPACE_RE = /\/\.bb\/plugins\/environment-personal-workspace\/host-data\/workspaces\/(thr_[\w-]+)$/;
 
@@ -717,6 +719,7 @@ export function isTrustedWorkspaceScriptCommand(
   }
 
   let sawScript = false;
+  if (hasUncertainCwd(parsed.segments, cwd)) return false;
   for (const seg of parsed.segments) {
     if (seg.hasUnsafeExpansion || seg.hasUnsafeMeta || seg.hasUnsafeEnv) return false;
     // Allow leading `cd <trusted-dir>` inside the chain
@@ -1080,6 +1083,110 @@ function isSafeLoopbackCurlSegment(seg: ParsedShellSegment): boolean {
   return sawUrl;
 }
 
+const READONLY_LAUNCHCTL_SUBCMDS_V3 = new Set([
+  "managername",
+  "list",
+  "print",
+  "print-disabled",
+  "blame",
+  "procinfo",
+  "hostinfo",
+  "version",
+  "help",
+]);
+
+function isSafeLaunchctlSegmentV3(seg: ParsedShellSegment, rules: ParsedPermissionRules): boolean {
+  if (seg.executable !== "launchctl") return false;
+  if (seg.hasUnsafeMeta || seg.hasUnsafeExpansion || seg.hasUnsafeEnv) return false;
+  if (seg.redirections.some(r => !r.safeNullOrStdErr)) return false;
+  const sub = seg.args[0]?.value;
+  if (sub && READONLY_LAUNCHCTL_SUBCMDS_V3.has(sub)) return true;
+  if (sub === "kickstart") {
+    const targets: string[] = [];
+    for (const a of seg.args.slice(1)) {
+      if (a.value.startsWith("-")) {
+        if (!/^-[kp]+$/.test(a.value)) return false;
+        continue;
+      }
+      targets.push(a.value);
+    }
+    if (targets.length !== 1 || !/^gui\/\d+\/[A-Za-z0-9._-]+$/.test(targets[0])) return false;
+    // Scoped kickstart requires an explicit global allow rule (prefix or regex).
+    return (
+      matchesExplicitGlobalRegexRule(seg, rules) ||
+      rules.allow.some(
+        r =>
+          r.source !== "project" &&
+          r.action === "command" &&
+          !r.wildcard &&
+          r.prefix !== undefined &&
+          (seg.raw === r.prefix || seg.raw.startsWith(r.prefix)),
+      )
+    );
+  }
+  return false;
+}
+
+function isSafeTmpMkdirSegmentV3(seg: ParsedShellSegment, cwd?: string): boolean {
+  if (seg.executable !== "mkdir") return false;
+  if (seg.hasUnsafeMeta || seg.hasUnsafeExpansion || seg.hasUnsafeEnv) return false;
+  if (seg.redirections.some(r => !r.safeNullOrStdErr)) return false;
+  const targets: string[] = [];
+  for (const a of seg.args) {
+    if (a.value.startsWith("-")) {
+      if (!/^-[pv]+$/.test(a.value)) return false;
+      continue;
+    }
+    targets.push(a.value);
+  }
+  if (targets.length === 0) return false;
+  const roots = [canonicalizePath("/tmp"), canonicalizePath(tmpdir())];
+  if (cwd) roots.push(canonicalizePath(join(cwd, "tmp")));
+  return targets.every(t => {
+    if (!t || hasPathTraversal(t)) return false;
+    const resolved = isAbsolute(t) ? canonicalizePath(t) : cwd ? canonicalizePath(t, cwd) : undefined;
+    if (!resolved) return false;
+    return roots.some(root => isStrictlyInsidePath(resolved, root));
+  });
+}
+
+/** Exact read-only command paths (confirmed against `wrangler --help`); a trailing `list` alone proves nothing. */
+const READONLY_WRANGLER_COMMANDS = new Set([
+  "whoami",
+  "d1 list",
+  "d1 migrations list",
+  "deployments list",
+  "dispatch-namespace list",
+  "hyperdrive list",
+  "kv key list",
+  "kv namespace list",
+  "pages deployment list",
+  "pages project list",
+  "pages secret list",
+  "pipelines list",
+  "queues consumer list",
+  "queues list",
+  "r2 bucket list",
+  "secret list",
+  "vectorize list",
+  "versions list",
+  "workflows list",
+]);
+
+function isSafeBunxWranglerReadSegment(seg: ParsedShellSegment, rules: ParsedPermissionRules): boolean {
+  if (seg.executable !== "bunx" || seg.args[0]?.value !== "wrangler") return false;
+  if (!hasGlobalCommandRule(rules, ["wrangler", "bunx wrangler"])) return false;
+  if (seg.redirections.some(r => !r.safeNullOrStdErr)) return false;
+  const args = seg.args.slice(1).map(a => a.value);
+  if (args.length === 1 && (args[0] === "--version" || args[0] === "-v")) return true;
+  // Positional words before the first flag; `queues consumer list <name>` keeps its operand.
+  const flagAt = args.findIndex(a => a.startsWith("-"));
+  const words = flagAt === -1 ? args : args.slice(0, flagAt);
+  if (READONLY_WRANGLER_COMMANDS.has(words.join(" "))) return true;
+  const withoutOperand = words.slice(0, -1).join(" ");
+  return (withoutOperand === "d1 migrations list" || withoutOperand === "queues consumer list");
+}
+
 function matchesExplicitGlobalRegexRule(seg: ParsedShellSegment, rules: ParsedPermissionRules): boolean {
   return rules.allow.some(
     r =>
@@ -1144,6 +1251,7 @@ function evaluateCommandAllowV3(
     bypassSandbox?: boolean;
     threadId?: string;
     appDataDir?: string;
+    allRmVerifiedScratch?: boolean;
     isVerifiedScratchRmSegment?: (seg: ParsedShellSegment, cwd?: string) => boolean;
   },
 ): boolean {
@@ -1163,19 +1271,25 @@ function evaluateCommandAllowV3(
   const parsed = parseShellCommand(text);
   if (!parsed.ok || parsed.hasInterpreterHeredoc || parsed.segments.length === 0) return false;
 
-  const allAndOnly = parsed.segments.every((s, idx) => idx === 0 || s.connectorBefore === "and");
-  let effectiveCwd = ctx.cwd;
-  for (const seg of parsed.segments) {
+  const trackCwd = createCwdTracker(ctx.cwd, (target, base) => canonicalizePath(target, base));
+  for (let idx = 0; idx < parsed.segments.length; idx++) {
+    const seg = parsed.segments[idx];
+    const nextSeg = parsed.segments[idx + 1];
+    const effectiveCwd = trackCwd(seg);
+    if (ctx.cwd !== undefined && effectiveCwd === undefined) return false;
     if (seg.hasUnsafeExpansion || seg.hasUnsafeMeta || seg.hasUnsafeEnv) return false;
 
     if (seg.executable === "cd") {
-      if (!isSafeCdSegment(seg.raw, rules.allow, effectiveCwd, true)) return false;
-      effectiveCwd = canonicalizePath(seg.args[0].value, effectiveCwd);
+      if (literalCdTarget(seg) === undefined || !isSafeCdSegment(seg.raw, rules.allow, effectiveCwd, true)) return false;
       continue;
     }
 
-    if (seg.executable === "rm" && allAndOnly && ctx.isVerifiedScratchRmSegment?.(seg, effectiveCwd)) {
-      continue;
+    if (seg.executable === "rm") {
+      const rmNotPiped = (idx === 0 || seg.connectorBefore === "and") && nextSeg?.connectorBefore !== "pipe";
+      if (rmNotPiped && (ctx.allRmVerifiedScratch || ctx.isVerifiedScratchRmSegment?.(seg, effectiveCwd))) {
+        continue;
+      }
+      return false;
     }
 
     const segCtx = { ...ctx, cwd: effectiveCwd };
@@ -1187,6 +1301,9 @@ function evaluateCommandAllowV3(
       isSafeGhSegment(seg, rules, effectiveCwd, ctx.threadId) ||
       isSafeDevRunnerSegment(seg, rules, effectiveCwd) ||
       isSafeLoopbackCurlSegment(seg) ||
+      isSafeLaunchctlSegmentV3(seg, rules) ||
+      isSafeTmpMkdirSegmentV3(seg, effectiveCwd) ||
+      isSafeBunxWranglerReadSegment(seg, rules) ||
       matchesExplicitGlobalRegexRule(seg, rules);
 
     if (!allowed) return false;
@@ -1275,6 +1392,12 @@ function detectSegmentInlineCode(seg: ParsedShellSegment): boolean {
   return false;
 }
 
+/** True when any segment may run somewhere other than the literal `cd` chain suggests. */
+function hasUncertainCwd(segments: ParsedShellSegment[], cwd: string | undefined): boolean {
+  const trackCwd = createCwdTracker(cwd ?? "/", (target, base) => resolve(base ?? "/", target));
+  return segments.some(seg => trackCwd(seg) === undefined || (seg.executable === "cd" && literalCdTarget(seg) === undefined));
+}
+
 function verifyWorkspaceScripts(
   parsed: ParsedShellCommand,
   rules: ParsedPermissionRules,
@@ -1282,7 +1405,7 @@ function verifyWorkspaceScripts(
   threadId: string | undefined,
   appDataDir: string | undefined,
 ): boolean {
-  if (!parsed.ok || parsed.segments.length === 0) return false;
+  if (!parsed.ok || parsed.segments.length === 0 || hasUncertainCwd(parsed.segments, cwd)) return false;
   let effectiveCwd = cwd;
   let sawAnyScript = false;
 
@@ -1345,6 +1468,13 @@ export function buildCommandCodeFacts(
         matchedPrefixes.add(p);
       }
     }
+    if (
+      seg.executable === "bunx" &&
+      seg.args[0]?.value === "wrangler" &&
+      hasGlobalCommandRule(rules, ["wrangler", "bunx wrangler"])
+    ) {
+      matchedPrefixes.add("wrangler");
+    }
   }
 
   // Determine whether cwd (or cd / git -C target inside command) is in a globally trusted workspace or own BB personal workspace
@@ -1354,7 +1484,7 @@ export function buildCommandCodeFacts(
       cwdTrusted = true;
     }
   }
-  if (!cwdTrusted && parsed.ok) {
+  if (!cwdTrusted && parsed.ok && !hasUncertainCwd(parsed.segments, ctx.cwd)) {
     for (const seg of parsed.segments) {
       if (seg.executable === "cd" && seg.args[0]?.value && !hasPathTraversal(seg.args[0].value)) {
         const dir = isAbsolute(seg.args[0].value) ? seg.args[0].value : ctx.cwd ? resolve(ctx.cwd, seg.args[0].value) : undefined;
@@ -1441,7 +1571,7 @@ function matchesUrlRule(rule: PermissionRule, urlString: string): boolean {
   }
 }
 
-function extractFilePaths(toolCall: Json): string[] {
+export function extractFilePaths(toolCall: Json): string[] {
   const paths: string[] = [];
   const rawInput = isPlainObject(toolCall.rawInput) ? toolCall.rawInput : undefined;
   for (const candidate of [rawInput?.Path, rawInput?.path, rawInput?.file_path, rawInput?.target_file, rawInput?.TargetFile, rawInput?.AbsolutePath]) {
@@ -1465,6 +1595,7 @@ export interface EvaluatePermissionContext {
   cwd?: string;
   mcpServers?: unknown;
   appDataDir?: string;
+  allRmVerifiedScratch?: boolean;
   isVerifiedScratchRmSegment?: (seg: ParsedShellSegment, cwd?: string) => boolean;
   log?: (message: string) => void;
 }
@@ -1538,7 +1669,25 @@ export function settingsPermissionDecision(
       context.log?.("settings-permissions denied command");
       return denyDecision();
     }
-    if (anyCommandRuleMatchesForBlock(rules.ask, commandLine)) return { kind: "ask" };
+    const matchedAsk = anyCommandRuleMatchesForBlock(rules.ask, commandLine);
+    if (matchedAsk) {
+      // In Policy v3 (activeQwen), verified scratch `rm` and safe read-only / explicitly allowed
+      // `launchctl kickstart` segments may bypass broad `command(rm -rf)` / `command(launchctl)` ask rules.
+      let allAskSegmentsExempted = false;
+      if (context.activeQwen) {
+        const parsedAsk = parseShellCommand(commandLine.trim());
+        if (parsedAsk.ok && parsedAsk.segments.length > 0) {
+          const asked = parsedAsk.segments.filter(seg => rules.ask.some(rule => matchesSegmentForBlock(rule, seg.raw)));
+          // Fail closed: a rule that matched only the whole command line exempts nothing.
+          allAskSegmentsExempted = asked.length > 0 && asked.every(seg => {
+            if (seg.executable === "rm" && context.allRmVerifiedScratch === true) return true;
+            if (seg.executable === "launchctl" && isSafeLaunchctlSegmentV3(seg, rules)) return true;
+            return false;
+          });
+        }
+      }
+      if (!allAskSegmentsExempted) return { kind: "ask" };
+    }
     const bypassSandbox = context.bypassSandbox ?? (rawInput?.BypassSandbox === true);
     if (allowOptionId && (context.activeQwen
       ? evaluateCommandAllowV3(commandLine, rules, {
@@ -1546,12 +1695,14 @@ export function settingsPermissionDecision(
           bypassSandbox,
           threadId: context.threadId,
           appDataDir: context.appDataDir,
+          allRmVerifiedScratch: context.allRmVerifiedScratch,
           isVerifiedScratchRmSegment: context.isVerifiedScratchRmSegment,
         })
       : matchesCommandAllow(rules, commandLine, context.cwd))) {
       context.log?.("settings-permissions auto-approved command");
       return { kind: "allow", optionId: allowOptionId };
     }
+    if (matchedAsk && !context.allRmVerifiedScratch) return { kind: "ask" };
     return undefined;
   }
 
