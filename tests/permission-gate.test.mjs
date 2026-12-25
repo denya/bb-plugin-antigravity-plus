@@ -785,6 +785,7 @@ test("Tier 1+2 upgrades: .zshenv/LaunchAgents guard, read-only/kickstart launchc
       appDataDir,
       classifierActiveEnabled: true,
       classifier: mockClassifier,
+      auditLogger: new PermissionGateAuditLogger(join(dir, "audit.jsonl")),
     });
     proxy.fromClient(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: dir, mcpServers: [] } }));
     proxy.fromAgent(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { sessionId: "sess_t12" } }));

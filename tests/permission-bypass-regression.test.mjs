@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import test from "node:test";
 
 import { AgyAcpProxy } from "../acp-proxy.ts";
@@ -67,7 +67,12 @@ test("same-command creation only vouches for missing or truncated paths over an 
   });
 });
 
-test("work-* cleanup excludes .git and brain scratch is limited to the current conversation", () => {
+// An isolated HOME under the tmp root (CONTRIBUTING's `mktemp -d`) turns every home path into generic tmp
+// scratch, where these home-scoped exclusions are not observable; they apply when HOME is outside tmp.
+const realOf = (path) => { try { return realpathSync(path); } catch { return path; } };
+const homeInTmp = [tmpdir(), "/tmp"].some((root) => (realOf(homedir()) + sep).startsWith(realOf(root) + sep));
+
+test("work-* cleanup excludes .git and brain scratch is limited to the current conversation", { skip: homeInTmp && "HOME is under the tmp root" }, () => {
   const appDataDir = join(homedir(), "no-such-app-data-bypass-test");
   const allowed = (target, extra) => evaluateScratchOriginGate({
     commandLine: `rm -rf ${target}`,
