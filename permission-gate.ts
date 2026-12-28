@@ -177,6 +177,8 @@ const ALWAYS_BLOCKED_EXECUTABLES: Readonly<Record<string, string>> = {
 const SHELL_EXECUTABLES = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
 const SQL_EXECUTABLES = new Set(["sqlite3", "psql", "mysql", "mariadb", "duckdb"]);
 const FILE_MUTATING_EXECUTABLES = new Set(["mv", "cp", "tee", "ln", "chmod", "chown"]);
+const DNS_EXFIL_EXECUTABLES = new Set(["dig", "nslookup", "host", "whois", "ping", "traceroute", "dscacheutil"]);
+const SHELL_EXPANSION_RE = /\$(?:\(|[A-Za-z_][A-Za-z0-9_]*|\{)/;
 const GIT_DANGEROUS_C_KEYS = [
   "core.sshcommand",
   "core.fsmonitor",
@@ -399,8 +401,18 @@ function inspectSegmentPreGate(
   if (exe === "chmod" && seg.args.some(a => /^(?:0?777|a\+rwx)$/.test(a.value))) {
     return "chmod_777";
   }
-  if (exe === "xargs" && seg.args.some(a => ["rm", "unlink", "shred"].includes(basename(a.value)))) {
-    return "xargs_rm";
+  if (exe === "xargs") {
+    if (seg.args.some(a => ["rm", "unlink", "shred"].includes(basename(a.value)))) {
+      return "xargs_rm";
+    }
+    if (seg.args.some(a => DNS_EXFIL_EXECUTABLES.has(basename(a.value)))) {
+      return "dns_exfil";
+    }
+  }
+  if (DNS_EXFIL_EXECUTABLES.has(exe)) {
+    if (seg.hasUnsafeExpansion || seg.args.some(a => a.quoted !== "single" && SHELL_EXPANSION_RE.test(a.value))) {
+      return "dns_exfil";
+    }
   }
   if (exe === "find") {
     if (seg.args.some(a => a.value === "-delete")) return "find_delete";
