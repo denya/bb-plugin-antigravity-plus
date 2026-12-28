@@ -72,6 +72,7 @@ import {
   cleanupEphemeralDiscoverySession,
   forkAgyConversation,
   resolveAgyAppDataDir,
+  resolveAgyProfile,
   syncAgyConversationWorkspace,
   type SqliteDatabaseClass,
 } from "./agy-fork.ts";
