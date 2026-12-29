@@ -1,5 +1,10 @@
 import { BoundedMap, BoundedSet } from "./runtime-primitives.ts";
 import {
+  deriveRememberableGrant,
+  type DerivedRememberableGrant,
+  type RememberedGrantsStore,
+} from "./remembered-grants.ts";
+import {
   threadStartParamsSchema,
   threadResumeParamsSchema,
   threadForkParamsSchema,
@@ -73,6 +78,7 @@ interface PendingSessionApproval {
   readonly threadId: string;
   readonly grantKey: string;
   readonly injectedSessionDecision: boolean;
+  readonly rememberableGrant?: DerivedRememberableGrant;
 }
 
 export type ApprovalDecision =
@@ -426,7 +432,13 @@ function computeSessionGrantKey(subject: Record<string, unknown>): string | null
   return computeSessionGrantSpec(subject)?.key ?? null;
 }
 
-export function createSubagentController(options: { replyToBridge?: (line: string) => void; now?: () => number } = {}) {
+export function createSubagentController(
+  options: {
+    replyToBridge?: (line: string) => void;
+    now?: () => number;
+    rememberedGrants?: RememberedGrantsStore;
+  } = {},
+) {
   const now = options.now ?? (() => Date.now());
   const policies = new Map<string, ThreadPolicy>();
   const releasedDisabledThreads = new BoundedSet<string>(512);
@@ -728,6 +740,20 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
       }
     }
 
+    if (
+      options.rememberedGrants &&
+      envelope.subject.kind === "command" &&
+      typeof envelope.subject.command === "string"
+    ) {
+      const matched = options.rememberedGrants.matchesCommand(
+        envelope.subject.command,
+        typeof envelope.subject.cwd === "string" ? envelope.subject.cwd : undefined,
+      );
+      if (matched) {
+        return allowDecisionForPayload(envelope.payload, envelope.subject, envelope.availableDecisions);
+      }
+    }
+
     if (!isSandboxEscape?.(envelope.payload, envelope.threadId)) {
       const grantKey = computeSessionGrantKey(envelope.subject);
       if (grantKey !== null && hasSessionGrant(envelope.threadId, grantKey)) {
@@ -749,12 +775,26 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
     const envelope = parseApprovalEnvelope(message);
     if (!envelope) return false;
     const destructive = isDestructiveMcpSubject(envelope.subject);
-    const grantSpec =
-      !isSandboxEscape?.(envelope.payload, envelope.threadId) &&
+    const sandboxEscape = isSandboxEscape?.(envelope.payload, envelope.threadId) === true;
+    const canAllow =
       envelope.availableDecisions.includes("allow_once") &&
-      allowDecisionForPayload(envelope.payload, envelope.subject, envelope.availableDecisions).kind === "allow"
-        ? computeSessionGrantSpec(envelope.subject)
+      allowDecisionForPayload(envelope.payload, envelope.subject, envelope.availableDecisions).kind === "allow";
+    const rememberableGrant =
+      options.rememberedGrants &&
+      canAllow &&
+      envelope.subject.kind === "command" &&
+      typeof envelope.subject.command === "string"
+        ? deriveRememberableGrant(
+            envelope.subject.command,
+            typeof envelope.subject.cwd === "string" ? envelope.subject.cwd : undefined,
+          )
         : null;
+    const grantSpec =
+      rememberableGrant !== null
+        ? { key: `remembered:${rememberableGrant.key}`, ttlMs: rememberableGrant.ttlMs }
+        : !sandboxEscape && canAllow
+          ? computeSessionGrantSpec(envelope.subject)
+          : null;
     if (grantSpec === null) {
       // An upstream `allow_for_session` would become a permanent, unscoped grant in the CLI.
       if (!destructive || !envelope.availableDecisions.includes("allow_for_session")) return false;
@@ -767,8 +807,9 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
       threadId: envelope.threadId,
       grantKey: grantSpec.key,
       grantTtlMs: grantSpec.ttlMs,
-      // Destructive grants live only here, with a TTL: never let the reply reach the CLI as-is.
-      injectedSessionDecision: destructive || !alreadyOffered,
+      ...(rememberableGrant ? { rememberableGrant } : {}),
+      // Destructive and persisted-remember grants are owned by the plugin: never let the reply reach the CLI as-is.
+      injectedSessionDecision: destructive || rememberableGrant !== null || !alreadyOffered,
     });
     if (alreadyOffered) return false;
 
@@ -781,7 +822,8 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
 
   /**
    * Inspects a JSON-RPC approval response from BB UI. Records a session grant on `allow_for_session`
-   * and rewrites synthetically offered `allow_for_session` decisions back to `allow_once` for the SDK.
+   * (and persists eligible narrow grants when backed by a RememberedGrantsStore), rewriting
+   * synthetically offered `allow_for_session` decisions back to `allow_once` for the SDK.
    */
   function handleApprovalResponse(parsed: unknown, line: string): string {
     if (!isRecord(parsed) || parsed.method !== undefined || !hasJsonRpcId(parsed.id)) return line;
@@ -790,6 +832,13 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
     pendingSessionApprovals.delete(parsed.id);
     const result = isRecord(parsed.result) ? parsed.result : null;
     if (result?.decision !== "allow_for_session") return line;
+    if (pending.rememberableGrant && options.rememberedGrants) {
+      try {
+        options.rememberedGrants.recordGrant(pending.rememberableGrant);
+      } catch {
+        // Best effort: still keep the in-memory session grant.
+      }
+    }
     addSessionGrant(pending.threadId, pending.grantKey, pending.grantTtlMs ?? null);
     if (!pending.injectedSessionDecision) return line;
     return JSON.stringify({ ...parsed, result: { ...result, decision: "allow_once" } });

@@ -256,6 +256,26 @@ export default async function antigravity(bb: BbPluginApi) {
           return { found: false, dataUrl: null, error: "Failed to load screenshot" };
         }
       },
+      async getBackgroundDenied({ threadId }, context) {
+        let target: CachedThreadTarget | null;
+        try {
+          target = await resolveThreadTarget(threadId, context.experimental_signal);
+        } catch {
+          return { pending: false, commandHead: null, ts: null };
+        }
+        if (!target) {
+          return { pending: false, commandHead: null, ts: null };
+        }
+        try {
+          return await hostClient.call(
+            "readBackgroundDenied",
+            { threadId },
+            { hostId: target.hostId, signal: context.experimental_signal },
+          );
+        } catch {
+          return { pending: false, commandHead: null, ts: null };
+        }
+      },
     });
 
     bb.events?.on?.("experimental_thread.events", ({ thread }) => {

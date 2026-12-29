@@ -144,6 +144,16 @@ export const authStateStampSchema = z
 
 export type AuthStateStamp = z.infer<typeof authStateStampSchema>;
 
+export const backgroundDeniedStateSchema = z
+  .object({
+    pending: z.boolean(),
+    commandHead: z.string().nullable(),
+    ts: z.number().int().nonnegative().nullable(),
+  })
+  .strict();
+
+export type BackgroundDeniedState = z.infer<typeof backgroundDeniedStateSchema>;
+
 export const swarmHostContract = {
   readSwarmBoard: {
     experimental_retryable: true,
@@ -173,6 +183,15 @@ export const hostContract = {
     input: z.object({}).strict(),
     output: authStateStampSchema,
   },
+  readBackgroundDenied: {
+    experimental_retryable: true,
+    input: z
+      .object({
+        threadId: z.string().min(1),
+      })
+      .strict(),
+    output: backgroundDeniedStateSchema,
+  },
 } as const satisfies PluginRpcContract;
 
 export const swarmRpcContract = {
@@ -193,5 +212,14 @@ export const swarmRpcContract = {
       })
       .strict(),
     output: swarmScreenshotDataSchema,
+  },
+  getBackgroundDenied: {
+    input: z
+      .object({
+        threadId: z.string().min(1),
+      })
+      .strict(),
+    output: backgroundDeniedStateSchema,
+    tags: ({ threadId }: { threadId: string }) => [`swarm:${threadId}`],
   },
 } as const satisfies PluginRpcContract;

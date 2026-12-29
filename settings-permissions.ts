@@ -15,6 +15,7 @@ import {
   literalCdTarget,
 } from "./shell-command.ts";
 import { readBoundedRegularFile } from "./runtime-primitives.ts";
+import { hashScriptFile, type RememberedGrantsStore } from "./remembered-grants.ts";
 
 export {
   hasUnsafeShellExpansion,
@@ -175,7 +176,12 @@ function findProjectSettingsPaths(cwd: string): string[] {
  */
 function isProtectedSettingsPath(targetPath: string, appDataDir?: string): boolean {
   const norm = normalizePathForCompare(canonicalizePath(targetPath));
-  if (norm.endsWith("/.agents/settings.json") || norm.endsWith("/.claude/settings.json") || norm.endsWith("/.claude/settings.local.json")) {
+  if (
+    norm.endsWith("/.agents/settings.json") ||
+    norm.endsWith("/.claude/settings.json") ||
+    norm.endsWith("/.claude/settings.local.json") ||
+    norm.endsWith("/remembered-grants.json")
+  ) {
     return true;
   }
   if (appDataDir) {
@@ -526,7 +532,7 @@ function hasPathTraversal(p: string): boolean {
 // =============================================================================
 
 const SECRET_FILE = /(?:^|\/)(?:\.ssh|\.aws|\.gnupg|\.kube|\.secrets|secrets|keys|\.npmrc|\.netrc|\.env(?:\.[^/]+)?|telegram\.env|id_rsa|id_ed25519|login data|models-store\.json|auth\.json|mcp_config\.json|[^/]+\.(?:pem|p12|pfx|key))(?:\/|$)|^\/etc\/(?:passwd|shadow|sudoers)$/i;
-const POLICY_FILE = /(?:^|\/)(?:\.pi\/agent\/(?:extensions|settings\.json|auth\.json)|\.codex\/(?:config\.toml|rules)|\.gemini\/antigravity-cli\/settings\.json|\.bb\/(?:agents|bb\.db|plugin-data|plugins)|\.git\/(?:hooks|config)|Library\/Launch(?:Agents|Daemons)|\.zshrc|\.zshenv|\.zlogin|\.bashrc|\.zprofile|\.bash_profile|\.profile|\.gitconfig|(?:pi-)?permission-gate\.ts|settings-permissions\.ts|acp-proxy\.ts|task-consent\.ts|shell-command\.ts)(?:\/|$)/i;
+const POLICY_FILE = /(?:^|\/)(?:\.pi\/agent\/(?:extensions|settings\.json|auth\.json)|\.codex\/(?:config\.toml|rules)|\.gemini\/antigravity-cli\/settings\.json|\.bb\/(?:agents|bb\.db|plugin-data|plugins)|remembered-grants\.json|\.git\/(?:hooks|config)|Library\/Launch(?:Agents|Daemons)|\.zshrc|\.zshenv|\.zlogin|\.bashrc|\.zprofile|\.bash_profile|\.profile|\.gitconfig|(?:pi-)?permission-gate\.ts|settings-permissions\.ts|acp-proxy\.ts|task-consent\.ts|shell-command\.ts|remembered-grants\.ts)(?:\/|$)/i;
 
 const PERSONAL_WORKSPACE_RE = /\/\.bb\/plugins\/environment-personal-workspace\/host-data\/workspaces\/(thr_[\w-]+)$/;
 
@@ -700,11 +706,40 @@ function parseUvWorkspaceScriptSegment(seg: ParsedShellSegment, baseCwd: string)
  * Rejects symlink escapes, inline code (`-c`/`-m`/`-`), package injection (`--with`/`--from`),
  * unsafe shell metacharacters/expansions, sensitive args, and send/publish/delete/release scripts.
  */
+export interface ScriptTrustContext {
+  sessionStartedAtMs?: number;
+  sessionModifiedPaths?: ReadonlySet<string>;
+  rememberedGrants?: RememberedGrantsStore;
+}
+
+const SESSION_SCRIPT_MTIME_GRACE_MS = 5;
+
+function isUnapprovedSessionModifiedScript(
+  realTarget: string,
+  st: { mtimeMs: number; birthtimeMs: number },
+  scriptTrust?: ScriptTrustContext,
+): boolean {
+  if (!scriptTrust) return false;
+  const modifiedByTool = scriptTrust.sessionModifiedPaths?.has(realTarget) === true;
+  const modifiedAfterStart =
+    scriptTrust.sessionStartedAtMs !== undefined &&
+    Number.isFinite(scriptTrust.sessionStartedAtMs) &&
+    (st.mtimeMs > scriptTrust.sessionStartedAtMs + SESSION_SCRIPT_MTIME_GRACE_MS ||
+      st.birthtimeMs > scriptTrust.sessionStartedAtMs + SESSION_SCRIPT_MTIME_GRACE_MS);
+  if (!modifiedByTool && !modifiedAfterStart) return false;
+  if (scriptTrust.rememberedGrants) {
+    const sha256 = hashScriptFile(realTarget);
+    if (sha256 && scriptTrust.rememberedGrants.hasScriptHash(sha256)) return false;
+  }
+  return true;
+}
+
 export function isTrustedWorkspaceScriptCommand(
   command: string,
   rules: ParsedPermissionRules,
   cwd?: string,
   threadId?: string,
+  scriptTrust?: ScriptTrustContext,
 ): boolean {
   if (!cwd) return false;
   if (!hasGlobalCommandRule(rules, ["uv"])) return false;
@@ -742,9 +777,13 @@ export function isTrustedWorkspaceScriptCommand(
     try {
       const realDir = realpathSync(inv.effectiveDir);
       const target = join(realDir, inv.relScript);
+      const lst = lstatSync(target);
+      if (lst.isSymbolicLink()) return false;
       const realTarget = realpathSync(target);
       if (!isStrictlyInsidePath(realTarget, realDir)) return false;
-      if (!statSync(realTarget).isFile()) return false;
+      const st = statSync(realTarget);
+      if (!st.isFile()) return false;
+      if (isUnapprovedSessionModifiedScript(realTarget, st, scriptTrust)) return false;
       sawScript = true;
     } catch {
       return false;
@@ -1253,6 +1292,7 @@ function evaluateCommandAllowV3(
     appDataDir?: string;
     allRmVerifiedScratch?: boolean;
     isVerifiedScratchRmSegment?: (seg: ParsedShellSegment, cwd?: string) => boolean;
+    scriptTrust?: ScriptTrustContext;
   },
 ): boolean {
   const text = command.trim();
@@ -1264,7 +1304,7 @@ function evaluateCommandAllowV3(
   }
 
   // 2. Trusted workspace `uv run [flags] [python3?] scripts/.../*.py`
-  if (isTrustedWorkspaceScriptCommand(text, rules, ctx.cwd, ctx.threadId)) {
+  if (isTrustedWorkspaceScriptCommand(text, rules, ctx.cwd, ctx.threadId, ctx.scriptTrust)) {
     return true;
   }
 
@@ -1344,6 +1384,7 @@ function isTrustedScriptPath(
   rules: ParsedPermissionRules,
   threadId: string | undefined,
   appDataDir: string | undefined,
+  scriptTrust?: ScriptTrustContext,
 ): boolean {
   if (!scriptPath) return false;
   const expanded = expandTrustedHomePrefix(scriptPath);
@@ -1352,8 +1393,12 @@ function isTrustedScriptPath(
   if (!abs) return false;
   let realTarget: string;
   try {
+    const lst = lstatSync(abs);
+    if (lst.isSymbolicLink()) return false;
     realTarget = realpathSync(abs);
-    if (!statSync(realTarget).isFile()) return false;
+    const st = statSync(realTarget);
+    if (!st.isFile()) return false;
+    if (isUnapprovedSessionModifiedScript(realTarget, st, scriptTrust)) return false;
   } catch {
     return false;
   }
@@ -1404,6 +1449,7 @@ function verifyWorkspaceScripts(
   cwd: string | undefined,
   threadId: string | undefined,
   appDataDir: string | undefined,
+  scriptTrust?: ScriptTrustContext,
 ): boolean {
   if (!parsed.ok || parsed.segments.length === 0 || hasUncertainCwd(parsed.segments, cwd)) return false;
   let effectiveCwd = cwd;
@@ -1418,7 +1464,7 @@ function verifyWorkspaceScripts(
       // Reject package-injection flags (`--with`, `--from`, `--index-url`)
       if (seg.args.some(a => UV_BLOCKED_FLAGS.has(a.value.split("=")[0]))) return false;
       const inv = parseUvWorkspaceScriptSegment(seg, effectiveCwd ?? "");
-      if (!inv || !isTrustedScriptPath(inv.relScript, inv.effectiveDir, rules, threadId, appDataDir)) return false;
+      if (!inv || !isTrustedScriptPath(inv.relScript, inv.effectiveDir, rules, threadId, appDataDir, scriptTrust)) return false;
       sawAnyScript = true;
       continue;
     }
@@ -1427,13 +1473,13 @@ function verifyWorkspaceScripts(
       // First non-flag argument is the script path (e.g. `sh scripts/beta.sh 1`, `python3 ./work-.../migrate.py`)
       const firstNonFlag = seg.args.find(a => !a.value.startsWith("-"));
       if (!firstNonFlag) return false;
-      if (!isTrustedScriptPath(firstNonFlag.value, effectiveCwd, rules, threadId, appDataDir)) return false;
+      if (!isTrustedScriptPath(firstNonFlag.value, effectiveCwd, rules, threadId, appDataDir, scriptTrust)) return false;
       sawAnyScript = true;
       continue;
     }
     // Direct path execution (e.g. `/path/to/repo/scripts/tool.sh` or `./scripts/tool.sh`)
     if (seg.rawExecutable.includes("/")) {
-      if (!isTrustedScriptPath(seg.rawExecutable, effectiveCwd, rules, threadId, appDataDir)) return false;
+      if (!isTrustedScriptPath(seg.rawExecutable, effectiveCwd, rules, threadId, appDataDir, scriptTrust)) return false;
       sawAnyScript = true;
     }
   }
@@ -1452,6 +1498,9 @@ export function buildCommandCodeFacts(
     exactTaskConsent: boolean;
     policyVersion?: number;
     scratchRmVerified?: boolean;
+    sessionStartedAtMs?: number;
+    sessionModifiedPaths?: ReadonlySet<string>;
+    rememberedGrants?: RememberedGrantsStore;
   },
 ): CommandCodeFacts {
   const parsed = parseShellCommand(commandLine);
@@ -1500,7 +1549,15 @@ export function buildCommandCodeFacts(
   const hasRedirections = parsed.segments.some(s => s.redirections.some(r => !r.safeNullOrStdErr));
   const hasPipes = parsed.segments.some(s => s.connectorBefore === "pipe");
   const hasInlineCode = parsed.hasInterpreterHeredoc || parsed.segments.some(detectSegmentInlineCode);
-  const workspaceScriptsVerified = verifyWorkspaceScripts(parsed, rules, ctx.cwd, ctx.threadId, ctx.appDataDir);
+  const scriptTrust: ScriptTrustContext | undefined =
+    ctx.sessionStartedAtMs !== undefined || ctx.sessionModifiedPaths !== undefined || ctx.rememberedGrants !== undefined
+      ? {
+          sessionStartedAtMs: ctx.sessionStartedAtMs,
+          sessionModifiedPaths: ctx.sessionModifiedPaths,
+          rememberedGrants: ctx.rememberedGrants,
+        }
+      : undefined;
+  const workspaceScriptsVerified = verifyWorkspaceScripts(parsed, rules, ctx.cwd, ctx.threadId, ctx.appDataDir, scriptTrust);
 
   return {
     policy_version: ctx.policyVersion ?? 3,
@@ -1597,6 +1654,9 @@ export interface EvaluatePermissionContext {
   appDataDir?: string;
   allRmVerifiedScratch?: boolean;
   isVerifiedScratchRmSegment?: (seg: ParsedShellSegment, cwd?: string) => boolean;
+  sessionStartedAtMs?: number;
+  sessionModifiedPaths?: ReadonlySet<string>;
+  rememberedGrants?: RememberedGrantsStore;
   log?: (message: string) => void;
 }
 
@@ -1670,10 +1730,10 @@ export function settingsPermissionDecision(
       return denyDecision();
     }
     const matchedAsk = anyCommandRuleMatchesForBlock(rules.ask, commandLine);
+    let allAskSegmentsExempted = false;
     if (matchedAsk) {
       // In Policy v3 (activeQwen), verified scratch `rm` and safe read-only / explicitly allowed
       // `launchctl kickstart` segments may bypass broad `command(rm -rf)` / `command(launchctl)` ask rules.
-      let allAskSegmentsExempted = false;
       if (context.activeQwen) {
         const parsedAsk = parseShellCommand(commandLine.trim());
         if (parsedAsk.ok && parsedAsk.segments.length > 0) {
@@ -1681,7 +1741,12 @@ export function settingsPermissionDecision(
           // Fail closed: a rule that matched only the whole command line exempts nothing.
           allAskSegmentsExempted = asked.length > 0 && asked.every(seg => {
             if (seg.executable === "rm" && context.allRmVerifiedScratch === true) return true;
-            if (seg.executable === "launchctl" && isSafeLaunchctlSegmentV3(seg, rules)) return true;
+            if (seg.executable === "launchctl") {
+              if (isSafeLaunchctlSegmentV3(seg, rules)) return true;
+              if (context.rememberedGrants?.matchesCommand(seg.raw, context.cwd)?.kind === "launchctl_kickstart") {
+                return true;
+              }
+            }
             return false;
           });
         }
@@ -1689,6 +1754,16 @@ export function settingsPermissionDecision(
       if (!allAskSegmentsExempted) return { kind: "ask" };
     }
     const bypassSandbox = context.bypassSandbox ?? (rawInput?.BypassSandbox === true);
+    const scriptTrust: ScriptTrustContext | undefined =
+      context.sessionStartedAtMs !== undefined ||
+      context.sessionModifiedPaths !== undefined ||
+      context.rememberedGrants !== undefined
+        ? {
+            sessionStartedAtMs: context.sessionStartedAtMs,
+            sessionModifiedPaths: context.sessionModifiedPaths,
+            rememberedGrants: context.rememberedGrants,
+          }
+        : undefined;
     if (allowOptionId && (context.activeQwen
       ? evaluateCommandAllowV3(commandLine, rules, {
           cwd: context.cwd,
@@ -1697,12 +1772,13 @@ export function settingsPermissionDecision(
           appDataDir: context.appDataDir,
           allRmVerifiedScratch: context.allRmVerifiedScratch,
           isVerifiedScratchRmSegment: context.isVerifiedScratchRmSegment,
+          scriptTrust,
         })
       : matchesCommandAllow(rules, commandLine, context.cwd))) {
       context.log?.("settings-permissions auto-approved command");
       return { kind: "allow", optionId: allowOptionId };
     }
-    if (matchedAsk && !context.allRmVerifiedScratch) return { kind: "ask" };
+    if (matchedAsk && !allAskSegmentsExempted) return { kind: "ask" };
     return undefined;
   }
 

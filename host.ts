@@ -15,7 +15,14 @@ import { readAntigravityProviderUsage } from "./usage.ts";
 import { createQuotaLimitTracker } from "./quota-limit.ts";
 import { AGY_LOGIN_COMMAND, MINIMUM_SUPPORTED_AGY_VERSION, planAntigravityInstallationRun, readAntigravityHealth, readAntigravityInstallationStatus } from "./maintenance.ts";
 import { ensureStableProxyHostFile, resolveAntigravityCommand, resolveAntigravityLaunchProfile, resolveAntigravityLaunchSpec, resolveAntigravityProfileArgs } from "./cli.ts";
-import { AGY_ACP_PROXY_FLAG, createSessionInstructionsCoordinator, runAgyAcpProxy } from "./acp-proxy.ts";
+import {
+  AGY_ACP_PROXY_FLAG,
+  clearBackgroundDeniedState,
+  createSessionInstructionsCoordinator,
+  readBackgroundDeniedState,
+  runAgyAcpProxy,
+} from "./acp-proxy.ts";
+import { RememberedGrantsStore } from "./remembered-grants.ts";
 import { resolveAgyAppDataDir, resolveAgyProfile } from "./agy-fork.ts";
 import { resolveAgyPluginSkillRoots } from "./agy-plugins.ts";
 import { readAgyAuthStateStamp } from "./auth-state.ts";
@@ -415,7 +422,10 @@ function replyToAcpBridge(line: string): void {
   queueMicrotask(() => experimental_acpProviderBridge.handleLine(line));
 }
 
-const subagentController = createSubagentController({ replyToBridge: replyToAcpBridge });
+const subagentController = createSubagentController({
+  replyToBridge: replyToAcpBridge,
+  rememberedGrants: new RememberedGrantsStore(),
+});
 
 export function interceptApproval(
   line: string,
@@ -801,7 +811,10 @@ function clearHostThread(threadId: string): void {
 }
 const hostThreadState: ThreadLifecycle = {
   onThreadStop: clearHostThread,
-  onThreadDiscard: clearHostThread,
+  onThreadDiscard(threadId: string) {
+    clearHostThread(threadId);
+    clearBackgroundDeniedState(proxyStateDir, threadId);
+  },
   onSessionEnded: clearHostThread,
   dispose() {
     for (const collection of hostThreadCollections) collection.clear();
@@ -1110,6 +1123,7 @@ export default experimental_defineHostEntry({
     readAuthStateStamp: () => ({
       stamp: readAgyAuthStateStamp(resolveAgyAppDataDir(resolveAntigravityProfileArgs(process.env))) ?? null,
     }),
+    readBackgroundDenied: ({ threadId }) => readBackgroundDeniedState(proxyStateDir, threadId),
     resolveNativeRoots: async ({ cwd }) => {
       const { geminiDir, appDataDir } = resolveAgyProfile(resolveAntigravityProfileArgs(process.env));
       const skills = await resolveAgyPluginSkillRoots({ cwd, geminiDir, appDataDir });

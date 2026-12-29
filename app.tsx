@@ -16,6 +16,7 @@ import {
   type ExperimentalPanelController,
   type ExperimentalThreadContextSegmentInput,
   type ExperimentalThreadContextSegmentProps,
+  type ExperimentalThreadHeaderRowProps,
   type ExperimentalThreadTabProps,
 } from "@get-bb/plugin-sdk/app";
 import {
@@ -2860,6 +2861,72 @@ function ProjectLinksSettingsSection() {
   );
 }
 
+function BackgroundDeniedContinueRow({ threadId }: ExperimentalThreadHeaderRowProps) {
+  const sdk = useSdk();
+  const [sending, setSending] = useState(false);
+  const [dismissedTs, setDismissedTs] = useState<number | null>(null);
+  const eligible = isAntigravityThreadEligible(threadId);
+  const query = experimental_useRpcQuery({
+    contract: swarmRpcContract,
+    method: "getBackgroundDenied",
+    input: { threadId },
+    enabled: eligible,
+  });
+
+  const data = query.data;
+  if (!eligible || !data?.pending || (data.ts !== null && dismissedTs === data.ts)) {
+    return null;
+  }
+
+  const handleContinue = async () => {
+    if (sending) return;
+    setSending(true);
+    try {
+      await sdk.threads.send({
+        threadId,
+        mode: "auto",
+        input: [{ type: "text", text: "Продолжай", mentions: [] }],
+      });
+      setDismissedTs(data.ts ?? Date.now());
+    } finally {
+      setSending(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/[0.08] px-3 py-1.5 text-xs dark:border-amber-400/25 dark:bg-amber-400/[0.08]">
+      <div className="min-w-0 text-foreground/90">
+        <span>Фоновый ход остановился без карточки подтверждения</span>
+        {data.commandHead ? (
+          <code className="ml-1.5 rounded bg-background/80 px-1 py-0.5 font-mono text-[11px] text-foreground">
+            {data.commandHead}
+          </code>
+        ) : null}
+        <span className="ml-1.5 text-muted-foreground">
+          — нажмите «Продолжить», чтобы открыть карточку аппрува здесь.
+        </span>
+      </div>
+      <div className="flex shrink-0 items-center gap-1.5">
+        <button
+          type="button"
+          disabled={sending}
+          onClick={() => void handleContinue()}
+          className="cursor-pointer rounded-md border border-amber-500/40 bg-amber-500/20 px-2.5 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:bg-amber-500/30 disabled:opacity-50"
+        >
+          {sending ? "Отправка…" : "Продолжить"}
+        </button>
+        <button
+          type="button"
+          onClick={() => setDismissedTs(data.ts ?? Date.now())}
+          className="cursor-pointer rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground"
+        >
+          Скрыть
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function AntigravityErrorStatusOverlay() {
   const sidebar = experimental_useSidebarThreads();
 
@@ -2902,6 +2969,11 @@ export default definePluginApp((app) => {
   app.slots.experimental_appOverlay?.({
     id: "builtin-provider-notice",
     component: BuiltinProviderNoticeOverlay,
+  });
+
+  app.slots.experimental_threadHeaderRow?.({
+    id: "background-denied-continue",
+    component: BackgroundDeniedContinueRow,
   });
 
   app.slots.settingsSection?.({

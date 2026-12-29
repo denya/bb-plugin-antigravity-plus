@@ -97,12 +97,18 @@ import { claimTaskConsent } from "./task-consent.ts";
 import {
   allRmSegmentsVerifiedScratch,
   evaluateHardPreGate,
+  formatGateCardReason,
   isVerifiedScratchRmSegment,
   PermissionGateAuditLogger,
   Qwen4PermissionClassifier,
   SessionScratchTracker,
   type Qwen4Classification,
 } from "./permission-gate.ts";
+import {
+  defaultRememberedGrantsPath,
+  deriveRememberableGrant,
+  RememberedGrantsStore,
+} from "./remembered-grants.ts";
 import { homedir } from "node:os";
 import { readNewSwarmBoardMessages, readSwarmWorkerConversationIds } from "./swarm-board.ts";
 import {
@@ -122,9 +128,79 @@ export const AGY_ACP_PROXY_SWITCH_ENV = "BB_AGY_ACP_PROXY";
 const INSTRUCTIONS_OPEN = "<system_instructions>";
 const INSTRUCTIONS_CLOSE = "</system_instructions>";
 const INTERNAL_ID_PREFIX = "bb-agy-acp-proxy:";
-const DENIED_PERMISSION_FOLLOW_UP =
-  "Your last tool call was denied, so it did not run. Do not retry it or work around it. " +
-  "Tell the user in one or two sentences what you were trying to do and what they need to approve or do themselves, then stop.";
+const BACKGROUND_DENY_THRESHOLD_MS = 250;
+const BG_DENIED_DIR_NAME = "bg-denied";
+const BG_DENIED_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const BACKGROUND_DENIED_PERMISSION_FOLLOW_UP =
+  "Your last tool call was automatically blocked because this turn ran in the background without an interactive approval prompt. " +
+  "Do not retry it, do not work around it, and NEVER tell the user to run the command manually in a terminal. " +
+  "State in one or two short sentences which step is ready and waiting for approval, and invite the user to click Continue or reply in this thread so the approval card can be shown, then stop.";
+const USER_DENIED_PERMISSION_FOLLOW_UP =
+  "Your last tool call was denied, so it did not run. Do not retry it or work around it, and NEVER tell the user to run the command manually in a terminal. " +
+  "Explain in one or two sentences what you were trying to do and ask the user how they want to proceed (using ask_question when offering choices), then stop.";
+const POLICY_DENIED_PERMISSION_FOLLOW_UP =
+  "Your last tool call is blocked by a permissions.deny rule, so it did not run. Do not retry it or work around it, and NEVER tell the user to run it manually in a terminal. " +
+  "State in one or two sentences what was blocked and stop.";
+
+export interface BackgroundDeniedState {
+  pending: boolean;
+  commandHead: string | null;
+  ts: number | null;
+}
+
+function backgroundDeniedFile(stateDir: string | undefined, threadId: unknown): string | undefined {
+  return stateDir && isSafeProxyStateId(threadId) ? join(stateDir, BG_DENIED_DIR_NAME, `${threadId}.json`) : undefined;
+}
+
+export function writeBackgroundDeniedState(
+  stateDir: string | undefined,
+  threadId: unknown,
+  commandHead: string | undefined,
+  nowMs = Date.now(),
+): void {
+  const file = backgroundDeniedFile(stateDir, threadId);
+  if (!file) return;
+  try {
+    atomicWriteFile(file, JSON.stringify({ version: 1, ts: nowMs, commandHead: commandHead ?? null }) + "\n");
+  } catch {
+    // Best effort.
+  }
+}
+
+export function clearBackgroundDeniedState(stateDir: string | undefined, threadId: unknown): void {
+  const file = backgroundDeniedFile(stateDir, threadId);
+  if (!file) return;
+  try {
+    rmSync(file, { force: true });
+  } catch {
+    // Best effort.
+  }
+}
+
+export function readBackgroundDeniedState(
+  stateDir: string | undefined,
+  threadId: unknown,
+  nowMs = Date.now(),
+): BackgroundDeniedState {
+  const file = backgroundDeniedFile(stateDir, threadId);
+  if (!file) return { pending: false, commandHead: null, ts: null };
+  const read = readBoundedRegularFile(file, 16 * 1024);
+  if (!read.ok) return { pending: false, commandHead: null, ts: null };
+  try {
+    const parsed = JSON.parse(read.content) as { version?: unknown; ts?: unknown; commandHead?: unknown };
+    if (parsed?.version !== 1 || typeof parsed.ts !== "number" || !Number.isFinite(parsed.ts)) {
+      return { pending: false, commandHead: null, ts: null };
+    }
+    if (nowMs - parsed.ts > BG_DENIED_MAX_AGE_MS) {
+      clearBackgroundDeniedState(stateDir, threadId);
+      return { pending: false, commandHead: null, ts: null };
+    }
+    const commandHead = typeof parsed.commandHead === "string" && parsed.commandHead.trim() ? parsed.commandHead.trim() : null;
+    return { pending: true, commandHead, ts: parsed.ts };
+  } catch {
+    return { pending: false, commandHead: null, ts: null };
+  }
+}
 const ACP_SESSION_BUSY_ERROR_CODE = -32003;
 /** The MCP server bb's ACP bridge serves BB's own tools from; agy names them `mcp_<server>_<tool>`. */
 const BB_BRIDGE_MCP_SERVER = "bb-bridge";
@@ -1253,7 +1329,7 @@ function mcpCardTitle(toolCall: Json, target: NonNullable<ReturnType<typeof extr
  * - File writes/edits: populates `toolCall.locations` and path in `title` when missing so BB
  *   displays the target path instead of `writeScope: null`.
  */
-function enrichPermissionRequestLine(line: string, message: Json): string {
+function enrichPermissionRequestLine(line: string, message: Json, gateReason?: string): string {
   const toolCall = message?.params?.toolCall;
   if (!isPlainObject(toolCall)) return line;
   const rawInput = isPlainObject(toolCall.rawInput) ? toolCall.rawInput : undefined;
@@ -1263,6 +1339,7 @@ function enrichPermissionRequestLine(line: string, message: Json): string {
 
   let nextTitle = title;
   let nextLocations: unknown = toolCall.locations;
+  let nextContent: unknown = toolCall.content;
   let changed = false;
 
   // 1. Rebuild MCP titles from structured input; never trust a bracket already in the title.
@@ -1298,6 +1375,14 @@ function enrichPermissionRequestLine(line: string, message: Json): string {
     }
   }
 
+  // 3. Inject host-authored gate reason into `toolCall.content` so BB's ACP bridge populates card `reason`.
+  if (typeof gateReason === "string" && gateReason.trim().length > 0) {
+    const reasonEntry = { type: "content", content: { type: "text", text: gateReason.trim() } };
+    const existing = Array.isArray(toolCall.content) ? toolCall.content : [];
+    nextContent = [...existing, reasonEntry];
+    changed = true;
+  }
+
   if (!changed) return line;
   return JSON.stringify({
     ...message,
@@ -1308,6 +1393,7 @@ function enrichPermissionRequestLine(line: string, message: Json): string {
         ...(nextTitle !== title ? { title: nextTitle } : {}),
         ...(nextLocations !== toolCall.locations ? { locations: nextLocations } : {}),
         ...(nextRawInput !== toolCall.rawInput ? { rawInput: nextRawInput } : {}),
+        ...(nextContent !== toolCall.content ? { content: nextContent } : {}),
       },
     },
   });
@@ -1349,6 +1435,8 @@ export interface AgyAcpProxyOptions {
   steer?: boolean;
   log?(message: string): void;
   threadId?: string;
+  /** Proxy state directory (used for persisted instructions and background-denial markers). */
+  stateDir?: string;
   /** Enable Layer 5 Qwen 4 Active Mode (auto-approves safe grey-zone commands; default true unless BB_AGY_CLASSIFIER_ACTIVE=0 or BB_AGY_CLASSIFIER_SHADOW=0). */
   classifierActiveEnabled?: boolean;
   /** Enable Layer 5 Qwen 4 Shadow Mode logging when Active Mode is disabled (default true unless BB_AGY_CLASSIFIER_SHADOW=0). */
@@ -1357,6 +1445,10 @@ export interface AgyAcpProxyOptions {
   classifier?: Qwen4PermissionClassifier;
   /** Injectable JSONL audit logger for testing. */
   auditLogger?: PermissionGateAuditLogger;
+  /** Injectable persistent remembered-grants store (user-click-only grants). */
+  rememberedGrants?: RememberedGrantsStore;
+  /** Clock override for testing background-denial detection. */
+  now?: () => number;
 }
 
 export class AgyAcpProxy {
@@ -1382,10 +1474,10 @@ export class AgyAcpProxy {
   private readonly internal = new Map<string, (response: Json) => void>();
   private readonly permissionRequests = new Map<
     unknown,
-    { sessionId: string; rejectOptionIds: Set<string>; audit?: PendingPermissionAudit }
+    { sessionId: string; rejectOptionIds: Set<string>; forwardedAtMs: number; commandHead?: string; audit?: PendingPermissionAudit }
   >();
   private readonly pendingClassifications = new Map<unknown, { sessionId: string }>();
-  private readonly deniedSessions = new Set<string>();
+  private readonly deniedSessions = new Map<string, "background" | "user" | "policy">();
   private readonly swarmBoardCursors = new Map<string, number>();
   private readonly activeSwarmSessions = new Set<string>();
   private readonly swarmToolDecisions = new Map<string, BoundedMap<string, "drop" | "forward">>();
@@ -1401,12 +1493,18 @@ export class AgyAcpProxy {
   private readonly classifierShadowEnabled: boolean;
   private readonly classifier: Qwen4PermissionClassifier;
   private readonly auditLogger: PermissionGateAuditLogger | undefined;
+  private readonly rememberedGrants: RememberedGrantsStore | undefined;
+  private readonly now: () => number;
 
   constructor(options: AgyAcpProxyOptions) {
     this.options = options;
     this.launchInstructions = options.launchInstructions;
     this.requireRestore = options.requireRestore === true;
+    this.now = options.now ?? (() => Date.now());
     this.settingsPermissions = createSettingsPermissionsLoader(options.appDataDir);
+    this.rememberedGrants =
+      options.rememberedGrants ??
+      (options.appDataDir ? new RememberedGrantsStore(defaultRememberedGrantsPath(), this.now) : undefined);
     const envDisabled =
       process.env.BB_AGY_CLASSIFIER_SHADOW === "0" || process.env.BB_AGY_CLASSIFIER_SHADOW === "false";
     const envActiveDisabled =
@@ -1555,6 +1653,7 @@ export class AgyAcpProxy {
             if (live) live.epoch = (live.epoch ?? 0) + 1;
             this.cancelledSessions.delete(promptSessionId);
             this.deniedSessions.delete(promptSessionId);
+            clearBackgroundDeniedState(this.options.stateDir, this.options.threadId);
           }
           if (isCompactPrompt(params) && promptSessionId) {
             this.compactions.set(message.id, { sessionId: promptSessionId, text: "", modelActed: false });
@@ -1807,6 +1906,9 @@ export class AgyAcpProxy {
             allRmVerifiedScratch,
             isVerifiedScratchRmSegment: (seg: Parameters<typeof isVerifiedScratchRmSegment>[0], cwd?: string) =>
               isVerifiedScratchRmSegment(seg, cwd, scratchContext),
+            sessionStartedAtMs: scratchTracker.startedAtMs,
+            sessionModifiedPaths: scratchTracker.modifiedPaths,
+            rememberedGrants: this.rememberedGrants,
             log: this.options.log,
           };
           let decision = settingsPermissionDecision(message, rules, policy);
@@ -1827,9 +1929,11 @@ export class AgyAcpProxy {
             ? summarizeCommandHead(shellInfo.commandLine)
             : extractMcpToolLabel(nestedCall && nestedCall !== "ask" ? nestedCall : message.params.toolCall);
 
+          const rememberCandidate = shellInfo ? deriveRememberableGrant(shellInfo.commandLine, sessionCwd) : null;
+
           // Layer 1a: Explicit static `deny` MUST actively reject instead of falling through to BB.
           if (decision?.kind === "deny") {
-            this.deniedSessions.add(sessionId);
+            this.deniedSessions.set(sessionId, "policy");
             this.auditLogger?.append({
               ts: new Date().toISOString(),
               sessionId,
@@ -1852,9 +1956,15 @@ export class AgyAcpProxy {
             ? evaluateHardPreGate(shellInfo.commandLine, sessionCwd, this.options.threadId, scratchContext)
             : undefined;
           if (hardPreGate && shellInfo) {
+            const gateReason = formatGateCardReason({
+              layer: "layer1_pregate",
+              reason: hardPreGate.reason,
+            });
             this.permissionRequests.set(message.id, {
               sessionId,
               rejectOptionIds: rejectOptionIds(message.params.options),
+              forwardedAtMs: this.now(),
+              commandHead,
               ...(this.auditLogger
                 ? {
                     audit: {
@@ -1869,30 +1979,37 @@ export class AgyAcpProxy {
                   }
                 : {}),
             });
-              return this.options.toClient(forwardLine);
-            }
+            return this.options.toClient(enrichPermissionRequestLine(line, message, gateReason));
+          }
 
-            // Layer 2: Explicit static `ask` red line & protected file/MCP guards — NEVER overridable by Layer 4 or Layer 5 LLM.
-            if (decision?.kind === "ask") {
-              this.permissionRequests.set(message.id, {
-                sessionId,
-                rejectOptionIds: rejectOptionIds(message.params.options),
-                ...(this.auditLogger
-                  ? {
-                      audit: {
-                        sessionId,
-                        mode: session.modeId,
-                        tool: typeof message.params?.toolCall?.name === "string" ? message.params.toolCall.name : "run_command",
-                        target: "",
-                        commandHead,
-                        layer: "layer2_static_ask",
-                        reason: decision.reason ?? "static_ask",
-                      },
-                    }
-                  : {}),
-              });
-              return this.options.toClient(forwardLine);
-            }
+          // Layer 2: Explicit static `ask` red line & protected file/MCP guards — NEVER overridable by Layer 4 or Layer 5 LLM.
+          if (decision?.kind === "ask") {
+            const gateReason = formatGateCardReason({
+              layer: "layer2_static_ask",
+              reason: decision.reason ?? "static_ask",
+              ...(rememberCandidate?.kind === "launchctl_kickstart" ? { rememberHint: rememberCandidate.label } : {}),
+            });
+            this.permissionRequests.set(message.id, {
+              sessionId,
+              rejectOptionIds: rejectOptionIds(message.params.options),
+              forwardedAtMs: this.now(),
+              commandHead,
+              ...(this.auditLogger
+                ? {
+                    audit: {
+                      sessionId,
+                      mode: session.modeId,
+                      tool: typeof message.params?.toolCall?.name === "string" ? message.params.toolCall.name : "run_command",
+                      target: "",
+                      commandHead,
+                      layer: "layer2_static_ask",
+                      reason: decision.reason ?? "static_ask",
+                    },
+                  }
+                : {}),
+            });
+            return this.options.toClient(enrichPermissionRequestLine(line, message, gateReason));
+          }
 
           // Layer 4: Deterministic Structural Safe Allow (only reached when Layer 1 & Layer 2 did not flag an invariant).
           if (decision?.kind === "allow") {
@@ -1910,6 +2027,32 @@ export class AgyAcpProxy {
             });
             return this.options.toAgent(
               JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { outcome: { outcome: "selected", optionId: decision.optionId } } }),
+            );
+          }
+
+          // Layer 4b: Narrow user-click-remembered grants (script SHA-256, non-destructive SSH host, scoped launchctl kickstart).
+          const allowOptForRemembered = allowOnceOptionId(message.params?.options);
+          const rememberedMatch =
+            shellInfo && allowOptForRemembered && this.rememberedGrants
+              ? this.rememberedGrants.matchesCommand(shellInfo.commandLine, sessionCwd)
+              : undefined;
+          if (rememberedMatch && allowOptForRemembered) {
+            this.options.log?.(`permission-gate remembered grant auto-approved (${rememberedMatch.kind})`);
+            this.auditLogger?.append({
+              ts: new Date().toISOString(),
+              sessionId,
+              mode: session.modeId,
+              tool: typeof message.params?.toolCall?.name === "string" ? message.params.toolCall.name : "run_command",
+              target: "",
+              commandHead,
+              layer: "layer4_remembered",
+              reason: rememberedMatch.kind,
+              policyVersion,
+              verdict: "allow",
+              userDecision: null,
+            });
+            return this.options.toAgent(
+              JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { outcome: { outcome: "selected", optionId: allowOptForRemembered } } }),
             );
           }
 
@@ -1934,6 +2077,9 @@ export class AgyAcpProxy {
               exactTaskConsent,
               policyVersion: 3,
               scratchRmVerified,
+              sessionStartedAtMs: scratchTracker.startedAtMs,
+              sessionModifiedPaths: scratchTracker.modifiedPaths,
+              rememberedGrants: this.rememberedGrants,
             });
 
             // Sandbox-bypass eligibility guard: an untrusted cwd with no matching global allow rule
@@ -1944,9 +2090,16 @@ export class AgyAcpProxy {
               codeFacts.global_allow_matches.length > 0 ||
               consent !== undefined;
             if (!sandboxEligible) {
+              const gateReason = formatGateCardReason({
+                layer: "layer1_pregate",
+                reason: "sandbox_escape",
+                ...(rememberCandidate ? { rememberHint: rememberCandidate.label } : {}),
+              });
               this.permissionRequests.set(reqId, {
                 sessionId,
                 rejectOptionIds: reqRejects,
+                forwardedAtMs: this.now(),
+                commandHead,
                 ...(this.auditLogger
                   ? {
                       audit: {
@@ -1961,7 +2114,7 @@ export class AgyAcpProxy {
                     }
                   : {}),
               });
-              return this.options.toClient(forwardLine);
+              return this.options.toClient(enrichPermissionRequestLine(line, message, gateReason));
             }
 
             const pending = { sessionId };
@@ -1982,10 +2135,13 @@ export class AgyAcpProxy {
                 allRmVerifiedScratch,
                 isVerifiedScratchRmSegment: (seg: Parameters<typeof isVerifiedScratchRmSegment>[0], cwd?: string) =>
                   isVerifiedScratchRmSegment(seg, cwd, scratchContext),
+                sessionStartedAtMs: scratchTracker.startedAtMs,
+                sessionModifiedPaths: scratchTracker.modifiedPaths,
+                rememberedGrants: this.rememberedGrants,
               });
               this.pendingClassifications.delete(reqId);
               if (latest?.kind === "deny") {
-                this.deniedSessions.add(sessionId);
+                this.deniedSessions.set(sessionId, "policy");
                 this.options.toAgent(JSON.stringify({ jsonrpc: "2.0", id: reqId, result: { outcome: { outcome: "selected", optionId: latest.optionId } } }));
                 return;
               }
@@ -2011,9 +2167,19 @@ export class AgyAcpProxy {
                 );
                 return;
               }
+              const askReason = stillActive ? (cls.reasonCode ? `${cls.status}:${cls.reasonCode}` : cls.status) : "cancelled_during_classify";
+              const gateReason = formatGateCardReason({
+                layer: "layer5_qwen4_active",
+                reason: stillActive ? cls.status : "cancelled_during_classify",
+                reasonCode: cls.reasonCode,
+                classifierStatus: cls.status,
+                ...(rememberCandidate ? { rememberHint: rememberCandidate.label } : {}),
+              });
               this.permissionRequests.set(reqId, {
                 sessionId,
                 rejectOptionIds: reqRejects,
+                forwardedAtMs: this.now(),
+                commandHead,
                 ...(this.auditLogger
                   ? {
                       audit: {
@@ -2023,19 +2189,29 @@ export class AgyAcpProxy {
                         target: "",
                         commandHead,
                         layer: "layer5_qwen4_active",
-                        reason: stillActive ? cls.status : "cancelled_during_classify",
+                        reason: askReason,
                         shadowPromise: Promise.resolve(cls),
                         exactTaskConsent,
                       },
                     }
                   : {}),
               });
-              this.options.toClient(forwardLine);
+              this.options.toClient(enrichPermissionRequestLine(line, message, gateReason));
             }).catch(() => {
               if (this.pendingClassifications.get(reqId) !== pending) return;
               this.pendingClassifications.delete(reqId);
-              this.permissionRequests.set(reqId, { sessionId, rejectOptionIds: reqRejects });
-              this.options.toClient(forwardLine);
+              const gateReason = formatGateCardReason({
+                layer: "layer5_qwen4_active",
+                classifierStatus: "error",
+                ...(rememberCandidate ? { rememberHint: rememberCandidate.label } : {}),
+              });
+              this.permissionRequests.set(reqId, {
+                sessionId,
+                rejectOptionIds: reqRejects,
+                forwardedAtMs: this.now(),
+                commandHead,
+              });
+              this.options.toClient(enrichPermissionRequestLine(line, message, gateReason));
             });
             return;
           }
@@ -2051,14 +2227,23 @@ export class AgyAcpProxy {
               appDataDir: this.settingsPermissions.appDataDir,
               exactTaskConsent: false,
               policyVersion: 1,
+              sessionStartedAtMs: scratchTracker.startedAtMs,
+              sessionModifiedPaths: scratchTracker.modifiedPaths,
+              rememberedGrants: this.rememberedGrants,
             });
             shadowPromise = this.classifier.classify(shellInfo.commandLine, codeFacts as unknown as Record<string, unknown>);
           }
 
+          const fallbackGateReason = formatGateCardReason({
+            layer: shadowPromise ? "layer5_qwen4_shadow" : "layer6_human",
+            ...(rememberCandidate ? { rememberHint: rememberCandidate.label } : {}),
+          });
           if (this.auditLogger) {
             this.permissionRequests.set(message.id, {
               sessionId,
               rejectOptionIds: rejectOptionIds(message.params.options),
+              forwardedAtMs: this.now(),
+              commandHead,
               audit: {
                 sessionId,
                 mode: session.modeId,
@@ -2069,12 +2254,24 @@ export class AgyAcpProxy {
                 shadowPromise,
               },
             });
-            return this.options.toClient(forwardLine);
+            return this.options.toClient(enrichPermissionRequestLine(line, message, fallbackGateReason));
           }
+          this.permissionRequests.set(message.id, {
+            sessionId,
+            rejectOptionIds: rejectOptionIds(message.params.options),
+            forwardedAtMs: this.now(),
+            commandHead,
+          });
+          return this.options.toClient(enrichPermissionRequestLine(line, message, fallbackGateReason));
         }
       }
       if (typeof sessionId === "string") {
-        this.permissionRequests.set(message.id, { sessionId, rejectOptionIds: rejectOptionIds(message.params.options) });
+        this.permissionRequests.set(message.id, {
+          sessionId,
+          rejectOptionIds: rejectOptionIds(message.params.options),
+          forwardedAtMs: this.now(),
+          commandHead: shellInfo ? summarizeCommandHead(shellInfo.commandLine) : undefined,
+        });
       }
       return this.options.toClient(forwardLine);
     }
@@ -2437,7 +2634,14 @@ export class AgyAcpProxy {
     const outcome = message.result?.outcome;
     const selectedOptionId = outcome?.outcome === "selected" && typeof outcome.optionId === "string" ? outcome.optionId : null;
     const wasRejected = selectedOptionId !== null && request.rejectOptionIds.has(selectedOptionId);
-    if (wasRejected) this.deniedSessions.add(request.sessionId);
+    if (wasRejected) {
+      const elapsedMs = this.now() - request.forwardedAtMs;
+      const isBackground = elapsedMs < BACKGROUND_DENY_THRESHOLD_MS;
+      this.deniedSessions.set(request.sessionId, isBackground ? "background" : "user");
+      if (isBackground) {
+        writeBackgroundDeniedState(this.options.stateDir, this.options.threadId, request.commandHead, this.now());
+      }
+    }
 
     const audit = request.audit;
     if (audit && this.auditLogger) {
@@ -2502,11 +2706,19 @@ export class AgyAcpProxy {
    * the turn ends with the agent explaining what it needed, then answer the original prompt.
    */
   private continueAfterDenial(response: Json, sessionId: string): boolean {
-    if (!this.deniedSessions.delete(sessionId)) return false;
+    const denialKind = this.deniedSessions.get(sessionId);
+    if (!denialKind) return false;
+    this.deniedSessions.delete(sessionId);
     if (response.result?.stopReason !== "end_turn" || this.cancelledSessions.has(sessionId)) return false;
+    const followUpPrompt =
+      denialKind === "background"
+        ? BACKGROUND_DENIED_PERMISSION_FOLLOW_UP
+        : denialKind === "policy"
+          ? POLICY_DENIED_PERMISSION_FOLLOW_UP
+          : USER_DENIED_PERMISSION_FOLLOW_UP;
     this.request(
       "session/prompt",
-      { sessionId, prompt: [{ type: "text", text: DENIED_PERMISSION_FOLLOW_UP }] },
+      { sessionId, prompt: [{ type: "text", text: followUpPrompt }] },
       followUp => {
         this.deniedSessions.delete(sessionId);
         if (followUp.error) {
@@ -3009,6 +3221,7 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
     toClient,
     store: createInstructionStore(ephemeralDiscovery ? undefined : stateDir, appDataDir, log),
     threadId,
+    stateDir: ephemeralDiscovery ? undefined : stateDir,
     appDataDir,
     ...(pendingLaunch.instructions !== undefined ? { launchInstructions: pendingLaunch.instructions } : {}),
     ...(pendingLaunch.requireRestore ? { requireRestore: true } : {}),

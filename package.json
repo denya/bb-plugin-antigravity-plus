@@ -47,6 +47,7 @@
     "shell-command.ts",
     "settings-permissions.ts",
     "permission-gate.ts",
+    "remembered-grants.ts",
     "task-consent.ts",
     "pi-permission-gate.ts",
     "agy-fork.ts",
