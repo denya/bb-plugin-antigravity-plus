@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import { chmodSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { chmodSync, closeSync, lstatSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
-import { atomicWriteFile, readBoundedRegularFile } from "./runtime-primitives.ts";
+import { atomicWriteFile, openRegularFileReadOnly, readBoundedRegularFile } from "./runtime-primitives.ts";
 import { parseShellCommand, type ParsedShellSegment } from "./shell-command.ts";
 
 export type RememberedGrantKind = "script_hash" | "ssh_host" | "launchctl_kickstart";
@@ -123,8 +123,25 @@ export function hashScriptFile(filePath: string): string | undefined {
     const real = realpathSync(filePath);
     const st = statSync(real);
     if (!st.isFile() || st.size > MAX_SCRIPT_HASH_BYTES) return undefined;
-    const buf = readFileSync(real);
-    return createHash("sha256").update(buf).digest("hex");
+    const opened = openRegularFileReadOnly(real, { noFollow: true });
+    if (!opened.ok) return undefined;
+    const { fd, size } = opened.handle;
+    try {
+      if (size > MAX_SCRIPT_HASH_BYTES) return undefined;
+      const hash = createHash("sha256");
+      const scratch = Buffer.allocUnsafe(65_536);
+      let total = 0;
+      for (;;) {
+        const count = readSync(fd, scratch, 0, scratch.length, null);
+        if (count <= 0) break;
+        total += count;
+        if (total > MAX_SCRIPT_HASH_BYTES) return undefined;
+        hash.update(scratch.subarray(0, count));
+      }
+      return hash.digest("hex");
+    } finally {
+      try { closeSync(fd); } catch { /* Best-effort close. */ }
+    }
   } catch {
     return undefined;
   }
